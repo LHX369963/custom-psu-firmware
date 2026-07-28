@@ -415,6 +415,10 @@ static void handle_encoders(void)
   }
   if (Encoders_TakePress(1u)) {
     show_set_values = !show_set_values;
+    /* The middle encoder is the local output control: leaving the flashing
+       set view applies the targets and enables output; returning to the set
+       view disables output before the values are edited again. */
+    output_enabled = !show_set_values;
     changed = true;
   }
   if (Encoders_TakePress(2u)) {

@@ -1,0 +1,9 @@
+/build/
+/build_adda/
+/MXTmpFiles/
+/Inc/
+/Src/
+*.log
+*.bin
+*.elf
+*.map

@@ -1,0 +1,547 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Main program body
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+#include "adc.h"
+#include "i2c.h"
+#include "usart.h"
+#include "gpio.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include <stdio.h>
+#include <string.h>
+#include "encoder.h"
+#include "mcp4728.h"
+#include "tm1640.h"
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+
+/* USER CODE BEGIN PV */
+static bool app_dac_found;
+static uint8_t app_dac_address;
+static bool output_enabled;
+static uint32_t target_voltage_mv;
+static uint32_t target_current_ma = 1000u;
+static uint8_t selected_digit = 1u;
+static bool show_set_values = true;
+static uint32_t actual_voltage_mv;
+static uint32_t actual_current_ma;
+static uint32_t actual_power_mw;
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+/* USER CODE BEGIN PFP */
+
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+static void uart_log(const char *message)
+{
+  HAL_UART_Transmit(&huart1, (const uint8_t *)message,
+                    (uint16_t)strlen(message), HAL_MAX_DELAY);
+}
+
+static uint16_t adc_read_channel(uint32_t channel)
+{
+  ADC_ChannelConfTypeDef config = {0};
+  config.Channel = channel;
+  config.Rank = ADC_REGULAR_RANK_1;
+  config.SamplingTime = ADC_SAMPLETIME_239CYCLES_5;
+
+  if (HAL_ADC_ConfigChannel(&hadc1, &config) != HAL_OK)
+  {
+    return 0xffffu;
+  }
+  if (HAL_ADC_Start(&hadc1) != HAL_OK)
+  {
+    return 0xffffu;
+  }
+  if (HAL_ADC_PollForConversion(&hadc1, 20u) != HAL_OK)
+  {
+    HAL_ADC_Stop(&hadc1);
+    return 0xffffu;
+  }
+
+  uint16_t value = (uint16_t)HAL_ADC_GetValue(&hadc1);
+  HAL_ADC_Stop(&hadc1);
+  return value;
+}
+
+static void log_adc_values(void)
+{
+  char line[128];
+  uint16_t voltage_raw = adc_read_channel(ADC_CHANNEL_0);
+  uint16_t current_raw = adc_read_channel(ADC_CHANNEL_1);
+  uint32_t voltage_mv = ((uint32_t)voltage_raw * 3300u + 2047u) / 4095u;
+  uint32_t current_mv = ((uint32_t)current_raw * 3300u + 2047u) / 4095u;
+
+  snprintf(line, sizeof(line),
+           "ADC voltage_feedback=%u (%lu mV), current_feedback=%u (%lu mV)\r\n",
+           voltage_raw, (unsigned long)voltage_mv,
+           current_raw, (unsigned long)current_mv);
+  uart_log(line);
+}
+
+static HAL_StatusTypeDef set_control_codes(uint8_t dac_address,
+                                           uint16_t voltage_code,
+                                           uint16_t current_code)
+{
+  /* Clamp both control nodes before changing the DAC. On any communication
+     failure the nodes remain forced low. */
+  HAL_GPIO_WritePin(VOLTAGE_ZERO_CLAMP_GPIO_Port,
+                    VOLTAGE_ZERO_CLAMP_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(CURRENT_ZERO_CLAMP_GPIO_Port,
+                    CURRENT_ZERO_CLAMP_Pin, GPIO_PIN_RESET);
+
+  HAL_StatusTypeDef status =
+      MCP4728_WriteInternalRef2x(&hi2c1, dac_address,
+                                voltage_code, current_code, 0u, 0u);
+  if (status == HAL_OK)
+  {
+    if (voltage_code != 0u)
+    {
+      HAL_GPIO_WritePin(VOLTAGE_ZERO_CLAMP_GPIO_Port,
+                        VOLTAGE_ZERO_CLAMP_Pin, GPIO_PIN_SET);
+    }
+    if (current_code != 0u)
+    {
+      HAL_GPIO_WritePin(CURRENT_ZERO_CLAMP_GPIO_Port,
+                        CURRENT_ZERO_CLAMP_Pin, GPIO_PIN_SET);
+    }
+  }
+  return status;
+}
+
+static uint16_t voltage_mv_to_code(uint32_t mv)
+{
+  /* Bench fit with MCP4728 internal 2.048 V reference and x2 gain:
+     Vout = 0.0058796543 * code - 0.1551947 V. */
+  if (mv == 0u) return 0u;
+  uint64_t numerator = (uint64_t)mv * 1000000ull + 155195000ull;
+  uint32_t code = (uint32_t)((numerator + 2939827ull) / 5879654ull);
+  return code > 4095u ? 4095u : (uint16_t)code;
+}
+
+static uint16_t current_ma_to_code(uint32_t ma)
+{
+  /* Loaded short-circuit calibration:
+     I(mA) = 2.116561 * code - 425.871. */
+  if (ma == 0u) return 0u;
+  uint64_t numerator = (uint64_t)ma * 1000000ull + 425870519ull;
+  uint32_t code = (uint32_t)((numerator + 1058280ull) / 2116561ull);
+  return code > 4095u ? 4095u : (uint16_t)code;
+}
+
+static void apply_targets(void)
+{
+  if (!app_dac_found) return;
+  if (!output_enabled) {
+    set_control_codes(app_dac_address, 0u, 0u);
+  } else {
+    set_control_codes(app_dac_address, voltage_mv_to_code(target_voltage_mv),
+                      current_ma_to_code(target_current_ma));
+  }
+}
+
+static void refresh_display(void)
+{
+  uint32_t voltage_mv = show_set_values ? target_voltage_mv : actual_voltage_mv;
+  uint32_t current_ma = show_set_values ? target_current_ma : actual_current_ma;
+  bool cc = output_enabled && target_current_ma != 0u &&
+            actual_current_ma + 50u >= target_current_ma &&
+            actual_voltage_mv + 100u < target_voltage_mv;
+  uint16_t blank_mask = 0u;
+  if (show_set_values && ((HAL_GetTick() / 350u) & 1u) == 0u) {
+    blank_mask = (uint16_t)((1u << selected_digit) |
+                            (1u << (selected_digit + 3u)));
+  }
+  /* P is always calculated from live voltage/current feedback. */
+  TM1640_SetMeasurementsMasked(voltage_mv, current_ma, actual_power_mw,
+                               output_enabled && !cc, cc, blank_mask);
+}
+
+static void log_state(void)
+{
+  char line[128];
+  snprintf(line, sizeof(line),
+           "STATE output=%u setU=%lu mV setI=%lu mA actualU=%lu mV "
+           "actualI=%lu mA actualP=%lu mW view=%s digit=%u\r\n",
+           output_enabled ? 1u : 0u, (unsigned long)target_voltage_mv,
+           (unsigned long)target_current_ma, (unsigned long)actual_voltage_mv,
+           (unsigned long)actual_current_ma, (unsigned long)actual_power_mw,
+           show_set_values ? "set" : "live", selected_digit);
+  uart_log(line);
+}
+
+static void execute_command(char *line)
+{
+  unsigned int voltage_code = 0u;
+  unsigned int current_code = 0u;
+  unsigned long value = 0u;
+
+  if (strcmp(line, "ZERO") == 0) {
+    output_enabled = false;
+    apply_targets();
+    refresh_display();
+    uart_log("OK ZERO\r\n");
+  } else if (strcmp(line, "READ") == 0) {
+    log_adc_values();
+  } else if (strcmp(line, "STATE") == 0) {
+    log_state();
+  } else if (strcmp(line, "VIEW SET") == 0) {
+    show_set_values = true;
+    refresh_display();
+    uart_log("OK VIEW SET\r\n");
+  } else if (strcmp(line, "VIEW LIVE") == 0) {
+    show_set_values = false;
+    refresh_display();
+    uart_log("OK VIEW LIVE\r\n");
+  } else if (sscanf(line, "VSET %lu", &value) == 1) {
+    if (value > 23920ul) value = 23920ul;
+    target_voltage_mv = (uint32_t)value;
+    apply_targets();
+    refresh_display();
+    uart_log("OK VSET\r\n");
+  } else if (sscanf(line, "ISET %lu", &value) == 1) {
+    if (value > 8238ul) value = 8238ul;
+    target_current_ma = (uint32_t)value;
+    apply_targets();
+    refresh_display();
+    uart_log("OK ISET\r\n");
+  } else if (strcmp(line, "ON") == 0) {
+    output_enabled = true;
+    apply_targets();
+    refresh_display();
+    uart_log("OK ON\r\n");
+  } else if (strcmp(line, "OFF") == 0) {
+    output_enabled = false;
+    apply_targets();
+    refresh_display();
+    uart_log("OK OFF\r\n");
+  } else if (sscanf(line, "SET %u %u", &voltage_code, &current_code) == 2) {
+    if (voltage_code > 4095u || current_code > 4095u) {
+      uart_log("ERROR DAC code exceeds 4095\r\n");
+    } else if (!app_dac_found) {
+      uart_log("ERROR MCP4728 unavailable\r\n");
+    } else if (set_control_codes(app_dac_address, (uint16_t)voltage_code,
+                                 (uint16_t)current_code) == HAL_OK) {
+      char response[64];
+      output_enabled = voltage_code != 0u || current_code != 0u;
+      int64_t estimated_uv =
+          (int64_t)voltage_code * 5879654ll - 155195000ll;
+      target_voltage_mv = estimated_uv <= 0 ? 0u :
+          (uint32_t)((estimated_uv + 500000ll) / 1000000ll);
+      int64_t estimated_ma =
+          ((int64_t)current_code * 2116561ll - 425870519ll + 500000ll) /
+          1000000ll;
+      target_current_ma = estimated_ma <= 0 ? 0u : (uint32_t)estimated_ma;
+      refresh_display();
+      snprintf(response, sizeof(response), "OK SET %u %u\r\n",
+               voltage_code, current_code);
+      uart_log(response);
+    } else {
+      uart_log("ERROR I2C write failed\r\n");
+    }
+  } else {
+    uart_log("ERROR unknown command\r\n");
+  }
+}
+
+static void poll_uart_commands(void)
+{
+  static char line[48];
+  static uint32_t used;
+  uint8_t byte;
+  while (HAL_UART_Receive(&huart1, &byte, 1u, 1u) == HAL_OK) {
+    if (byte == '\r' || byte == '\n') {
+      if (used != 0u) {
+        line[used] = '\0';
+        execute_command(line);
+        used = 0u;
+      }
+    } else if (used + 1u < sizeof(line)) {
+      line[used++] = (char)byte;
+    } else {
+      used = 0u;
+      uart_log("ERROR command too long\r\n");
+    }
+  }
+}
+
+static void handle_encoders(void)
+{
+  int16_t dv = Encoders_TakeDelta(0u);
+  int16_t ds = Encoders_TakeDelta(1u);
+  int16_t di = Encoders_TakeDelta(2u);
+  bool changed = false;
+
+  if (dv != 0) {
+    show_set_values = true;
+    uint32_t step = target_voltage_mv < 10000u ?
+        (selected_digit == 0u ? 1000u : selected_digit == 1u ? 100u : 10u) :
+        (selected_digit == 0u ? 10000u : selected_digit == 1u ? 1000u : 100u);
+    int32_t next = (int32_t)target_voltage_mv + dv * (int32_t)step;
+    if (next < 0) next = 0;
+    if (next > 23920) next = 23920;
+    target_voltage_mv = (uint32_t)next;
+    changed = true;
+  }
+  if (di != 0) {
+    show_set_values = true;
+    uint32_t step = target_current_ma < 10000u ?
+        (selected_digit == 0u ? 1000u : selected_digit == 1u ? 100u : 10u) :
+        (selected_digit == 0u ? 10000u : selected_digit == 1u ? 1000u : 100u);
+    int32_t next = (int32_t)target_current_ma + di * (int32_t)step;
+    if (next < 0) next = 0;
+    if (next > 8238) next = 8238;
+    target_current_ma = (uint32_t)next;
+    changed = true;
+  }
+  if (ds != 0) {
+    show_set_values = true;
+    int32_t next = (int32_t)selected_digit + ds;
+    if (next < 0) next = 0;
+    if (next > 2) next = 2;
+    selected_digit = (uint8_t)next;
+    changed = true;
+  }
+  if (Encoders_TakePress(0u)) {
+    target_voltage_mv = 0u;
+    changed = true;
+  }
+  if (Encoders_TakePress(1u)) {
+    show_set_values = !show_set_values;
+    changed = true;
+  }
+  if (Encoders_TakePress(2u)) {
+    target_current_ma = 0u;
+    changed = true;
+  }
+  if (changed) {
+    apply_targets();
+    refresh_display();
+    log_state();
+  }
+}
+
+static void service_measurements_and_display(uint32_t now)
+{
+  static uint32_t last_sample;
+  static uint32_t last_display;
+  if ((uint32_t)(now - last_sample) >= 50u) {
+    last_sample = now;
+    uint32_t voltage_sum = 0u;
+    uint32_t current_sum = 0u;
+    for (uint8_t i = 0u; i < 8u; ++i) {
+      voltage_sum += adc_read_channel(ADC_CHANNEL_0);
+      current_sum += adc_read_channel(ADC_CHANNEL_1);
+    }
+    uint32_t voltage_raw = (voltage_sum + 4u) / 8u;
+    uint32_t current_raw = (current_sum + 4u) / 8u;
+
+    /* The power board's 0..5 V readback represents 0..30 V (x6).
+       The 3.3 V ADC consequently saturates near 19.8 V output. */
+    actual_voltage_mv = (voltage_raw * 19800u + 2047u) / 4095u;
+    if (current_raw == 0u) {
+      actual_current_ma = 0u;
+    } else {
+      actual_current_ma = (uint32_t)
+          (((uint64_t)current_raw * 9121202ull + 13518225ull + 500000ull) /
+           1000000ull);
+    }
+    actual_power_mw = (uint32_t)
+        (((uint64_t)actual_voltage_mv * actual_current_ma + 500u) / 1000u);
+  }
+  if ((uint32_t)(now - last_display) >= 50u) {
+    last_display = now;
+    refresh_display();
+  }
+}
+
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+
+  /* USER CODE BEGIN 1 */
+
+  /* USER CODE END 1 */
+
+  /* MCU Configuration--------------------------------------------------------*/
+
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  HAL_Init();
+
+  /* USER CODE BEGIN Init */
+
+  /* USER CODE END Init */
+
+  /* Configure the system clock */
+  SystemClock_Config();
+
+  /* USER CODE BEGIN SysInit */
+
+  /* USER CODE END SysInit */
+
+  /* Initialize all configured peripherals */
+  MX_GPIO_Init();
+  MX_ADC1_Init();
+  MX_I2C1_Init();
+  MX_USART1_UART_Init();
+  /* USER CODE BEGIN 2 */
+  HAL_ADCEx_Calibration_Start(&hadc1);
+  TM1640_Init();
+  Encoders_Init();
+
+  uint8_t dac_address = 0u;
+  bool dac_found = MCP4728_Find(&hi2c1, &dac_address);
+  app_dac_found = dac_found;
+  app_dac_address = dac_address;
+  char startup_line[80];
+  if (dac_found)
+  {
+    snprintf(startup_line, sizeof(startup_line),
+             "MCP4728 detected at I2C address 0x%02X\r\n", dac_address);
+    uart_log(startup_line);
+    set_control_codes(dac_address, 0u, 0u);
+  }
+  else
+  {
+    uart_log("ERROR: MCP4728 not detected at 0x60..0x67\r\n");
+  }
+  refresh_display();
+  uart_log("PSU UI ready: ZERO/ON/OFF/VSET/ISET/SET/READ/STATE/VIEW\r\n");
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
+  while (1)
+  {
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+    uint32_t now = HAL_GetTick();
+    Encoders_Update(now);
+    service_measurements_and_display(now);
+    handle_encoders();
+    poll_uart_commands();
+  }
+  /* USER CODE END 3 */
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+  /** Initializes the RCC Oscillators according to the specified parameters
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Initializes the CPU, AHB and APB buses clocks
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_ADC;
+  PeriphClkInit.AdcClockSelection = RCC_ADCPCLK2_DIV2;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/* USER CODE BEGIN 4 */
+
+/* USER CODE END 4 */
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  __disable_irq();
+  while (1)
+  {
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+#ifdef USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */

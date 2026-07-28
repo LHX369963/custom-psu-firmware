@@ -1,0 +1,3 @@
+config load /home/harry/Desktop/dev-board/power/firmware/adda_test/adda_test.ioc
+project generate /home/harry/Desktop/dev-board/power/firmware/adda_test
+exit

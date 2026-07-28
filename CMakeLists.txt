@@ -47,6 +47,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/tm1640.c
     Core/Src/mcp4728.c
     Core/Src/encoder.c
+    Core/Src/calibration.c
 )
 
 # Add include paths

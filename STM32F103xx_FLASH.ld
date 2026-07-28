@@ -56,7 +56,8 @@ ENTRY(Reset_Handler)
 MEMORY
 {
 RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 20K
-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 64K
+/* Last two 1 KiB pages (0x0800F800..0x0800FFFF) hold calibration slots. */
+FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 62K
 }
 
 /* Highest address of the user mode stack */

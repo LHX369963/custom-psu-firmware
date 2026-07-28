@@ -30,6 +30,7 @@
 #include "encoder.h"
 #include "mcp4728.h"
 #include "tm1640.h"
+#include "calibration.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -149,22 +150,12 @@ static HAL_StatusTypeDef set_control_codes(uint8_t dac_address,
 
 static uint16_t voltage_mv_to_code(uint32_t mv)
 {
-  /* Bench fit with MCP4728 internal 2.048 V reference and x2 gain:
-     Vout = 0.0058796543 * code - 0.1551947 V. */
-  if (mv == 0u) return 0u;
-  uint64_t numerator = (uint64_t)mv * 1000000ull + 155195000ull;
-  uint32_t code = (uint32_t)((numerator + 2939827ull) / 5879654ull);
-  return code > 4095u ? 4095u : (uint16_t)code;
+  return Calibration_ValueToCode(CAL_VSET, mv);
 }
 
 static uint16_t current_ma_to_code(uint32_t ma)
 {
-  /* Loaded short-circuit calibration:
-     I(mA) = 2.116561 * code - 425.871. */
-  if (ma == 0u) return 0u;
-  uint64_t numerator = (uint64_t)ma * 1000000ull + 425870519ull;
-  uint32_t code = (uint32_t)((numerator + 1058280ull) / 2116561ull);
-  return code > 4095u ? 4095u : (uint16_t)code;
+  return Calibration_ValueToCode(CAL_ISET, ma);
 }
 
 static void apply_targets(void)
@@ -208,11 +199,58 @@ static void log_state(void)
   uart_log(line);
 }
 
+static const char *calibration_name(CalibrationChannel channel)
+{
+  static const char *names[CAL_CHANNEL_COUNT] = {
+    "VSET", "ISET", "VREAD", "IREAD"
+  };
+  return channel < CAL_CHANNEL_COUNT ? names[channel] : "?";
+}
+
+static bool calibration_channel(const char *name, CalibrationChannel *channel)
+{
+  for (uint8_t i = 0u; i < CAL_CHANNEL_COUNT; ++i) {
+    if (strcmp(name, calibration_name((CalibrationChannel)i)) == 0) {
+      *channel = (CalibrationChannel)i;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void log_calibration(void)
+{
+  char line[112];
+  snprintf(line, sizeof(line), "CAL source=%s version=1 sequence=%lu crc=%08lX\r\n",
+           Calibration_IsStored() ? "flash" : "ram",
+           (unsigned long)Calibration_Sequence(),
+           (unsigned long)Calibration_Crc());
+  uart_log(line);
+  for (uint8_t i = 0u; i < CAL_CHANNEL_COUNT; ++i) {
+    const CalibrationLinear *linear =
+        Calibration_Get((CalibrationChannel)i);
+    snprintf(line, sizeof(line), "CAL %s gain=%ld offset=%ld\r\n",
+             calibration_name((CalibrationChannel)i),
+             (long)linear->gain, (long)linear->offset);
+    uart_log(line);
+  }
+}
+
+static void calibration_output_off(void)
+{
+  output_enabled = false;
+  apply_targets();
+  refresh_display();
+}
+
 static void execute_command(char *line)
 {
   unsigned int voltage_code = 0u;
   unsigned int current_code = 0u;
   unsigned long value = 0u;
+  char channel_name[8] = {0};
+  long gain = 0;
+  long offset = 0;
 
   if (strcmp(line, "ZERO") == 0) {
     output_enabled = false;
@@ -223,6 +261,40 @@ static void execute_command(char *line)
     log_adc_values();
   } else if (strcmp(line, "STATE") == 0) {
     log_state();
+  } else if (strcmp(line, "CAL?") == 0 ||
+             strcmp(line, "CAL SHOW") == 0) {
+    log_calibration();
+  } else if (sscanf(line, "CAL SET %7s %ld %ld",
+                    channel_name, &gain, &offset) == 3) {
+    CalibrationChannel channel;
+    if (!calibration_channel(channel_name, &channel) ||
+        !Calibration_Set(channel, (int32_t)gain, (int32_t)offset)) {
+      uart_log("ERROR invalid calibration channel or coefficient\r\n");
+    } else {
+      calibration_output_off();
+      uart_log("OK CAL SET RAM ONLY; output OFF\r\n");
+    }
+  } else if (strcmp(line, "CAL SAVE") == 0) {
+    calibration_output_off();
+    if (Calibration_Save()) {
+      uart_log("OK CAL SAVED; output OFF\r\n");
+      log_calibration();
+    } else {
+      uart_log("ERROR CAL SAVE failed; output OFF\r\n");
+    }
+  } else if (strcmp(line, "CAL LOAD") == 0) {
+    calibration_output_off();
+    if (Calibration_Load()) {
+      uart_log("OK CAL LOADED; output OFF\r\n");
+      log_calibration();
+    } else {
+      uart_log("ERROR no valid stored calibration\r\n");
+    }
+  } else if (strcmp(line, "CAL DEFAULT") == 0) {
+    calibration_output_off();
+    Calibration_UseDefaults();
+    uart_log("OK CAL DEFAULT RAM ONLY; use CAL SAVE to persist\r\n");
+    log_calibration();
   } else if (strcmp(line, "VIEW SET") == 0) {
     show_set_values = true;
     refresh_display();
@@ -232,13 +304,15 @@ static void execute_command(char *line)
     refresh_display();
     uart_log("OK VIEW LIVE\r\n");
   } else if (sscanf(line, "VSET %lu", &value) == 1) {
-    if (value > 23920ul) value = 23920ul;
+    uint32_t maximum = Calibration_CodeToValue(CAL_VSET, 4095u);
+    if (value > maximum) value = maximum;
     target_voltage_mv = (uint32_t)value;
     apply_targets();
     refresh_display();
     uart_log("OK VSET\r\n");
   } else if (sscanf(line, "ISET %lu", &value) == 1) {
-    if (value > 8238ul) value = 8238ul;
+    uint32_t maximum = Calibration_CodeToValue(CAL_ISET, 4095u);
+    if (value > maximum) value = maximum;
     target_current_ma = (uint32_t)value;
     apply_targets();
     refresh_display();
@@ -262,14 +336,10 @@ static void execute_command(char *line)
                                  (uint16_t)current_code) == HAL_OK) {
       char response[64];
       output_enabled = voltage_code != 0u || current_code != 0u;
-      int64_t estimated_uv =
-          (int64_t)voltage_code * 5879654ll - 155195000ll;
-      target_voltage_mv = estimated_uv <= 0 ? 0u :
-          (uint32_t)((estimated_uv + 500000ll) / 1000000ll);
-      int64_t estimated_ma =
-          ((int64_t)current_code * 2116561ll - 425870519ll + 500000ll) /
-          1000000ll;
-      target_current_ma = estimated_ma <= 0 ? 0u : (uint32_t)estimated_ma;
+      target_voltage_mv =
+          Calibration_CodeToValue(CAL_VSET, (uint16_t)voltage_code);
+      target_current_ma =
+          Calibration_CodeToValue(CAL_ISET, (uint16_t)current_code);
       refresh_display();
       snprintf(response, sizeof(response), "OK SET %u %u\r\n",
                voltage_code, current_code);
@@ -284,7 +354,7 @@ static void execute_command(char *line)
 
 static void poll_uart_commands(void)
 {
-  static char line[48];
+  static char line[96];
   static uint32_t used;
   uint8_t byte;
   while (HAL_UART_Receive(&huart1, &byte, 1u, 1u) == HAL_OK) {
@@ -316,7 +386,8 @@ static void handle_encoders(void)
         (selected_digit == 0u ? 10000u : selected_digit == 1u ? 1000u : 100u);
     int32_t next = (int32_t)target_voltage_mv + dv * (int32_t)step;
     if (next < 0) next = 0;
-    if (next > 23920) next = 23920;
+    uint32_t maximum = Calibration_CodeToValue(CAL_VSET, 4095u);
+    if ((uint32_t)next > maximum) next = (int32_t)maximum;
     target_voltage_mv = (uint32_t)next;
     changed = true;
   }
@@ -326,7 +397,8 @@ static void handle_encoders(void)
         (selected_digit == 0u ? 10000u : selected_digit == 1u ? 1000u : 100u);
     int32_t next = (int32_t)target_current_ma + di * (int32_t)step;
     if (next < 0) next = 0;
-    if (next > 8238) next = 8238;
+    uint32_t maximum = Calibration_CodeToValue(CAL_ISET, 4095u);
+    if ((uint32_t)next > maximum) next = (int32_t)maximum;
     target_current_ma = (uint32_t)next;
     changed = true;
   }
@@ -371,16 +443,10 @@ static void service_measurements_and_display(uint32_t now)
     uint32_t voltage_raw = (voltage_sum + 4u) / 8u;
     uint32_t current_raw = (current_sum + 4u) / 8u;
 
-    /* The power board's 0..5 V readback represents 0..30 V (x6).
-       The 3.3 V ADC consequently saturates near 19.8 V output. */
-    actual_voltage_mv = (voltage_raw * 19800u + 2047u) / 4095u;
-    if (current_raw == 0u) {
-      actual_current_ma = 0u;
-    } else {
-      actual_current_ma = (uint32_t)
-          (((uint64_t)current_raw * 9121202ull + 13518225ull + 500000ull) /
-           1000000ull);
-    }
+    actual_voltage_mv =
+        Calibration_CodeToValue(CAL_VREAD, (uint16_t)voltage_raw);
+    actual_current_ma =
+        Calibration_CodeToValue(CAL_IREAD, (uint16_t)current_raw);
     actual_power_mw = (uint32_t)
         (((uint64_t)actual_voltage_mv * actual_current_ma + 500u) / 1000u);
   }
@@ -431,6 +497,7 @@ int main(void)
   HAL_ADCEx_Calibration_Start(&hadc1);
   TM1640_Init();
   Encoders_Init();
+  Calibration_Init();
 
   uint8_t dac_address = 0u;
   bool dac_found = MCP4728_Find(&hi2c1, &dac_address);
@@ -449,7 +516,8 @@ int main(void)
     uart_log("ERROR: MCP4728 not detected at 0x60..0x67\r\n");
   }
   refresh_display();
-  uart_log("PSU UI ready: ZERO/ON/OFF/VSET/ISET/SET/READ/STATE/VIEW\r\n");
+  uart_log("PSU UI ready: ZERO/ON/OFF/VSET/ISET/SET/READ/STATE/VIEW/CAL\r\n");
+  log_calibration();
   /* USER CODE END 2 */
 
   /* Infinite loop */

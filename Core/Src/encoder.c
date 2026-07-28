@@ -27,6 +27,7 @@ static Encoder encoders[3] = {
 };
 
 static uint32_t last_scan;
+static volatile bool initialized;
 static const int8_t transition[16] = {
    0, -1,  1,  0,  1,  0,  0, -1,
   -1,  0,  0,  1,  0,  1, -1,  0
@@ -39,6 +40,20 @@ static uint8_t read_ab(const Encoder *e)
   return (uint8_t)((a << 1) | b);
 }
 
+static void decode_transition(Encoder *e)
+{
+  uint8_t next = read_ab(e);
+  e->quarter += transition[(e->ab << 2) | next];
+  e->ab = next;
+  if (e->quarter >= 4) {
+    e->delta++;
+    e->quarter = 0;
+  } else if (e->quarter <= -4) {
+    e->delta--;
+    e->quarter = 0;
+  }
+}
+
 void Encoders_Init(void)
 {
   for (uint8_t i = 0; i < 3; ++i) {
@@ -48,6 +63,19 @@ void Encoders_Init(void)
     encoders[i].sw_count = encoders[i].sw_down ? 20u : 0u;
   }
   last_scan = HAL_GetTick();
+  initialized = true;
+}
+
+void Encoders_Tick1ms(void)
+{
+  if (!initialized) return;
+
+  /* Encoder 1 uses the oscillator-special-function pins PD0 and PC15.
+     Their EXTI setup is valid on the bench, but unlike the ordinary GPIO
+     pins used by the working current encoder it has not produced reliable
+     quadrature callbacks.  Sample this one encoder from the fixed 1 ms
+     SysTick ISR instead of the variable-duration application loop. */
+  decode_transition(&encoders[0]);
 }
 
 void Encoders_Update(uint32_t now_ms)
@@ -95,20 +123,12 @@ bool Encoders_TakePress(uint8_t index)
 
 void HAL_GPIO_EXTI_Callback(uint16_t gpio_pin)
 {
-  for (uint8_t i = 0u; i < 3u; ++i) {
+  /* Encoder 1 is decoded by Encoders_Tick1ms(). */
+  for (uint8_t i = 1u; i < 3u; ++i) {
     Encoder *e = &encoders[i];
     if (gpio_pin != e->a_pin && gpio_pin != e->b_pin) continue;
 
-    uint8_t next = read_ab(e);
-    e->quarter += transition[(e->ab << 2) | next];
-    e->ab = next;
-    if (e->quarter >= 4) {
-      e->delta++;
-      e->quarter = 0;
-    } else if (e->quarter <= -4) {
-      e->delta--;
-      e->quarter = 0;
-    }
+    decode_transition(e);
     break;
   }
 }

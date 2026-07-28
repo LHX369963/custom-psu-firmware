@@ -136,18 +136,25 @@ static void format_three(uint8_t offset, uint32_t milli_units)
 void TM1640_SetMeasurements(uint32_t voltage_mv, uint32_t current_ma,
                             uint32_t power_mw, bool cv_green, bool cc_red)
 {
-  TM1640_SetMeasurementsMasked(voltage_mv, current_ma, power_mw,
+  TM1640_SetMeasurementsMasked(voltage_mv, current_ma, power_mw, false,
                                cv_green, cc_red, 0u);
 }
 
 void TM1640_SetMeasurementsMasked(uint32_t voltage_mv, uint32_t current_ma,
-                                  uint32_t power_mw, bool cv_green, bool cc_red,
+                                  uint32_t power_mw, bool show_set_label,
+                                  bool cv_green, bool cc_red,
                                   uint16_t blank_grid_mask)
 {
   memset(display_ram, 0, sizeof(display_ram));
   format_three(0u, voltage_mv);
   format_three(3u, current_ma);
-  format_three(6u, power_mw);
+  if (show_set_label) {
+    display_ram[6] = 0x6du; /* S */
+    display_ram[7] = 0x79u; /* E */
+    display_ram[8] = 0x78u; /* t */
+  } else {
+    format_three(6u, power_mw);
+  }
   for (uint8_t i = 0u; i < 9u; ++i) {
     if ((blank_grid_mask & (1u << i)) != 0u) display_ram[i] = 0u;
   }

@@ -6,7 +6,7 @@
 #include "stm32f1xx_hal.h"
 
 #define CAL_MAGIC          0x434C4150u /* "PALC", little-endian */
-#define CAL_VERSION        1u
+#define CAL_VERSION        2u
 #define CAL_SCALE          1000000ll
 #define CAL_SLOT_SIZE      1024u
 #define CAL_SLOT0_ADDRESS  0x0800F800u
@@ -28,7 +28,10 @@ _Static_assert(sizeof(CalibrationRecord) <= CAL_SLOT_SIZE,
 static const CalibrationLinear defaults[CAL_CHANNEL_COUNT] = {
   [CAL_VSET]  = {5879654, -155195000},
   [CAL_ISET]  = {2116561, -425870519},
-  [CAL_VREAD] = {4835165,          0},
+  /* PA0 is approximately 1:1 with the output in its valid low-voltage
+     readback range. Unit 1 measured 1.0003 V while the old x6 assumption
+     displayed 5.98 V, giving 0.808799 mV per ADC code. */
+  [CAL_VREAD] = { 808799,          0},
   [CAL_IREAD] = {9121202,   13518225},
 };
 

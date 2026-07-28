@@ -183,6 +183,7 @@ static void refresh_display(void)
   }
   /* P is always calculated from live voltage/current feedback. */
   TM1640_SetMeasurementsMasked(voltage_mv, current_ma, actual_power_mw,
+                               show_set_values,
                                output_enabled && !cc, cc, blank_mask);
 }
 
@@ -221,7 +222,7 @@ static bool calibration_channel(const char *name, CalibrationChannel *channel)
 static void log_calibration(void)
 {
   char line[112];
-  snprintf(line, sizeof(line), "CAL source=%s version=1 sequence=%lu crc=%08lX\r\n",
+  snprintf(line, sizeof(line), "CAL source=%s version=2 sequence=%lu crc=%08lX\r\n",
            Calibration_IsStored() ? "flash" : "ram",
            (unsigned long)Calibration_Sequence(),
            (unsigned long)Calibration_Crc());

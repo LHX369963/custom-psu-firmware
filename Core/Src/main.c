@@ -311,7 +311,6 @@ static void handle_encoders(void)
   bool changed = false;
 
   if (dv != 0) {
-    show_set_values = true;
     uint32_t step = target_voltage_mv < 10000u ?
         (selected_digit == 0u ? 1000u : selected_digit == 1u ? 100u : 10u) :
         (selected_digit == 0u ? 10000u : selected_digit == 1u ? 1000u : 100u);
@@ -322,7 +321,6 @@ static void handle_encoders(void)
     changed = true;
   }
   if (di != 0) {
-    show_set_values = true;
     uint32_t step = target_current_ma < 10000u ?
         (selected_digit == 0u ? 1000u : selected_digit == 1u ? 100u : 10u) :
         (selected_digit == 0u ? 10000u : selected_digit == 1u ? 1000u : 100u);
@@ -333,7 +331,6 @@ static void handle_encoders(void)
     changed = true;
   }
   if (ds != 0) {
-    show_set_values = true;
     int32_t next = (int32_t)selected_digit + ds;
     if (next < 0) next = 0;
     if (next > 2) next = 2;
@@ -419,7 +416,10 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-
+  /* PD0/PD1 do not become GPIO until AFIO PD01_REMAP is set.  Do this before
+     MX_GPIO_Init configures their EXTI lines, matching the already-correct
+     SWJ_NOJTAG-before-PB4 sequence used by the working current encoder. */
+  __HAL_AFIO_REMAP_PD01_ENABLE();
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */

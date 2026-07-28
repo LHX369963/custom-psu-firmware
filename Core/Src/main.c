@@ -54,9 +54,9 @@
 static bool app_dac_found;
 static uint8_t app_dac_address;
 static bool output_enabled;
-static uint32_t target_voltage_mv;
+static uint32_t target_voltage_mv = 5000u;
 static uint32_t target_current_ma = 1000u;
-static uint8_t selected_digit = 1u;
+static uint8_t selected_digit = 0u;
 static bool show_set_values = true;
 static uint32_t actual_voltage_mv;
 static uint32_t actual_current_ma;

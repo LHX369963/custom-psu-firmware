@@ -29,16 +29,30 @@ signed 32-bit integers, while gain must be positive.
 CAL?
 CAL SET VSET 5879654 -155195000
 CAL SET ISET 2116561 -425870519
-CAL SET VREAD 808799 0
+CAL SET VREAD 11488118 15115267
 CAL SET IREAD 9121202 13518225
 CAL SAVE
 CAL LOAD
 CAL DEFAULT
 ```
 
+For optically isolated UART links, the equivalent short forms reduce the
+chance of a corrupted command:
+
+```text
+CVS 5879654 -155195000
+CIS 2116561 -425870519
+CVR 11488118 15115267
+CIR 9121202 13518225
+```
+
 `CAL SET` changes RAM only. `CAL SAVE` persists all four channels. Every command
 that changes or saves calibration first forces the output OFF. `CAL DEFAULT`
 also changes RAM only until followed by `CAL SAVE`.
+
+`tools_calibration.py` uses the short forms, retries failed transfers, reads
+the coefficients back verbatim, and refuses to save a syntactically valid but
+corrupted transfer.
 
 ## Multi-unit workflow
 

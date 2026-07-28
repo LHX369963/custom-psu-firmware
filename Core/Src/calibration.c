@@ -28,10 +28,9 @@ _Static_assert(sizeof(CalibrationRecord) <= CAL_SLOT_SIZE,
 static const CalibrationLinear defaults[CAL_CHANNEL_COUNT] = {
   [CAL_VSET]  = {5879654, -155195000},
   [CAL_ISET]  = {2116561, -425870519},
-  /* PA0 is approximately 1:1 with the output in its valid low-voltage
-     readback range. Unit 1 measured 1.0003 V while the old x6 assumption
-     displayed 5.98 V, giving 0.808799 mV per ADC code. */
-  [CAL_VREAD] = { 808799,          0},
+  /* Nominal fallback for the corrected 4.7 k / 47 k PA0 divider. Each unit
+     should still receive its own measured coefficients in reserved Flash. */
+  [CAL_VREAD] = {11488118,   15115267},
   [CAL_IREAD] = {9121202,   13518225},
 };
 

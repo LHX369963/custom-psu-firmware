@@ -10,6 +10,12 @@ from datetime import datetime
 import serial
 
 CHANNELS = ("VSET", "ISET", "VREAD", "IREAD")
+SHORT_COMMAND = {
+    "VSET": "CVS",
+    "ISET": "CIS",
+    "VREAD": "CVR",
+    "IREAD": "CIR",
+}
 COEFFICIENT_RE = re.compile(
     r"^CAL (VSET|ISET|VREAD|IREAD) gain=(-?\d+) offset=(-?\d+)$"
 )
@@ -41,39 +47,71 @@ class Board:
                 break
         return lines
 
+    def command_until(self, command, prefix, attempts=20, **kwargs):
+        """Retry commands crossing the deliberately slow isolated UART."""
+        last = []
+        for _ in range(attempts):
+            last = self.command(command, **kwargs)
+            if any(line.startswith(prefix) for line in last):
+                return last
+            time.sleep(0.1)
+        raise RuntimeError(f"{command!r} failed after {attempts} attempts: {last!r}")
+
     def calibration(self):
-        lines = self.command("CAL?")
-        coefficients = {}
-        metadata = {}
-        for line in lines:
-            match = COEFFICIENT_RE.match(line)
-            if match:
-                coefficients[match.group(1)] = {
-                    "gain": int(match.group(2)),
-                    "offset": int(match.group(3)),
-                }
-            elif line.startswith("CAL source="):
-                for item in line[4:].split():
-                    key, value = item.split("=", 1)
-                    metadata[key] = value
-        if set(coefficients) != set(CHANNELS):
-            raise RuntimeError(f"incomplete CAL? response: {lines!r}")
-        return {"metadata": metadata, "channels": coefficients}
+        last = []
+        for _ in range(20):
+            lines = self.command("CAL?")
+            last = lines
+            coefficients = {}
+            metadata = {}
+            for line in lines:
+                match = COEFFICIENT_RE.match(line)
+                if match:
+                    coefficients[match.group(1)] = {
+                        "gain": int(match.group(2)),
+                        "offset": int(match.group(3)),
+                    }
+                elif line.startswith("CAL source="):
+                    for item in line[4:].split():
+                        key, value = item.split("=", 1)
+                        metadata[key] = value
+            if set(coefficients) == set(CHANNELS) and metadata:
+                return {"metadata": metadata, "channels": coefficients}
+            time.sleep(0.1)
+        raise RuntimeError(f"incomplete CAL? response: {last!r}")
 
     def install(self, coefficients, save):
-        zero = self.command("ZERO")
-        if not any(line.startswith("OK ZERO") for line in zero):
-            raise RuntimeError(f"ZERO failed: {zero!r}")
+        self.command_until("ZERO", "OK ZERO")
         for channel, values in coefficients.items():
-            response = self.command(
-                f"CAL SET {channel} {values['gain']} {values['offset']}"
-            )
-            if not any(line.startswith("OK CAL SET") for line in response):
-                raise RuntimeError(f"{channel} update failed: {response!r}")
+            for attempt in range(20):
+                self.command_until(
+                    f"{SHORT_COMMAND[channel]} "
+                    f"{values['gain']} {values['offset']}",
+                    "OK CAL SET",
+                )
+                # A corrupted line can remain syntactically valid. Never save
+                # it until firmware echoes the exact requested coefficients.
+                actual = self.calibration()["channels"][channel]
+                if actual == values:
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(
+                    f"{channel} verification failed after {attempt + 1} "
+                    f"attempts: wanted {values!r}, read back {actual!r}"
+                )
         if save:
-            response = self.command("CAL SAVE", timeout=5.0)
-            if not any(line.startswith("OK CAL SAVED") for line in response):
-                raise RuntimeError(f"CAL SAVE failed: {response!r}")
+            self.command_until(
+                "CAL SAVE", "OK CAL SAVED", timeout=5.0, attempts=20
+            )
+            stored = self.calibration()
+            persisted = all(
+                stored["channels"].get(channel) == values
+                for channel, values in coefficients.items()
+            )
+            if (stored["metadata"].get("source") != "flash" or
+                    not persisted):
+                raise RuntimeError(f"Flash verification failed: {stored!r}")
 
 
 def fit(points):

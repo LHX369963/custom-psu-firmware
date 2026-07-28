@@ -265,6 +265,22 @@ static void execute_command(char *line)
   } else if (strcmp(line, "CAL?") == 0 ||
              strcmp(line, "CAL SHOW") == 0) {
     log_calibration();
+  } else if (sscanf(line, "%7s %ld %ld",
+                    channel_name, &gain, &offset) == 3 &&
+             (strcmp(channel_name, "CVS") == 0 ||
+              strcmp(channel_name, "CIS") == 0 ||
+              strcmp(channel_name, "CVR") == 0 ||
+              strcmp(channel_name, "CIR") == 0)) {
+    CalibrationChannel channel =
+        strcmp(channel_name, "CVS") == 0 ? CAL_VSET :
+        strcmp(channel_name, "CIS") == 0 ? CAL_ISET :
+        strcmp(channel_name, "CVR") == 0 ? CAL_VREAD : CAL_IREAD;
+    if (!Calibration_Set(channel, (int32_t)gain, (int32_t)offset)) {
+      uart_log("ERROR invalid calibration coefficient\r\n");
+    } else {
+      calibration_output_off();
+      uart_log("OK CAL SET RAM ONLY; output OFF\r\n");
+    }
   } else if (sscanf(line, "CAL SET %7s %ld %ld",
                     channel_name, &gain, &offset) == 3) {
     CalibrationChannel channel;

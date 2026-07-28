@@ -31,7 +31,10 @@ static const CalibrationLinear defaults[CAL_CHANNEL_COUNT] = {
   /* Nominal fallback for the corrected 4.7 k / 47 k PA0 divider. Each unit
      should still receive its own measured coefficients in reserved Flash. */
   [CAL_VREAD] = {11488118,   15115267},
-  [CAL_IREAD] = {9121202,   13518225},
+  /* Nominal fallback for R17 = 470 ohm (AD8221 gain about 106.1). The
+     1.5 kohm prototype used about 9.12 mA/code; gain scaling predicts
+     about 2.92 mA/code here. Per-unit bench calibration remains preferred. */
+  [CAL_IREAD] = {2915080,   13291512},
 };
 
 static CalibrationRecord active;

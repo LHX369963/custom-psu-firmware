@@ -174,6 +174,19 @@ void TM1640_SetRaw(const uint8_t *data, uint32_t count)
   tm1640_flush();
 }
 
+void TM1640_SetError(bool visible)
+{
+  memset(display_ram, 0, sizeof(display_ram));
+  if (visible) {
+    for (uint8_t offset = 0u; offset < 9u; offset += 3u) {
+      display_ram[offset] = 0x79u;      /* E */
+      display_ram[offset + 1u] = 0x50u; /* r */
+      display_ram[offset + 2u] = 0x50u; /* r */
+    }
+  }
+  tm1640_flush();
+}
+
 void TM1640_DisplayOff(void)
 {
   memset(display_ram, 0, sizeof(display_ram));

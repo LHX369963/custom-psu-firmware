@@ -1,5 +1,6 @@
 /build/
 /build_adda/
+/build_adda_no_clamp/
 /MXTmpFiles/
 /Inc/
 /Src/
@@ -9,3 +10,5 @@
 *.map
 __pycache__/
 *.pyc
+/bootloader/build*/
+/build_bootloader_test*/

@@ -27,6 +27,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
 # Core project settings
 project(${CMAKE_PROJECT_NAME})
 message("Build type: " ${CMAKE_BUILD_TYPE})
+option(ADDATEST_DISABLE_ZERO_CLAMP
+       "Release PB14/PB15 permanently for control-node diagnosis" OFF)
 
 # Enable CMake support for ASM and C languages
 enable_language(C ASM)
@@ -36,6 +38,12 @@ add_executable(${CMAKE_PROJECT_NAME})
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
+
+# The application follows the resident 8 KiB bootloader.  SystemInit uses
+# these definitions to relocate the interrupt vector table before HAL starts.
+target_compile_definitions(stm32cubemx INTERFACE
+    USER_VECT_TAB_ADDRESS
+)
 
 # Link directories setup
 target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
@@ -58,6 +66,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined symbols
+    $<$<BOOL:${ADDATEST_DISABLE_ZERO_CLAMP}>:ADDATEST_DISABLE_ZERO_CLAMP>
 )
 
 # Remove wrong libob.a library dependency when using cpp files
@@ -68,4 +77,12 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
     stm32cubemx
 
     # Add user defined libraries
+)
+
+add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -O binary
+            $<TARGET_FILE:${CMAKE_PROJECT_NAME}>
+            ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_PROJECT_NAME}.bin
+    COMMAND ${CMAKE_SIZE} $<TARGET_FILE:${CMAKE_PROJECT_NAME}>
+    COMMENT "Generating relocated application binary"
 )

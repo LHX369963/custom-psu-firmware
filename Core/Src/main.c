@@ -31,11 +31,16 @@
 #include "mcp4728.h"
 #include "tm1640.h"
 #include "calibration.h"
+#include "bootloader_interface.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+typedef enum {
+  PROTECTION_OK = 0,
+  PROTECTION_VOLTAGE,
+  PROTECTION_OVERCURRENT
+} ProtectionFault;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -56,11 +61,22 @@ static uint8_t app_dac_address;
 static bool output_enabled;
 static uint32_t target_voltage_mv = 5000u;
 static uint32_t target_current_ma = 1000u;
-static uint8_t selected_digit = 0u;
+/* Digit zero is the leftmost displayed digit.  Voltage and current keep
+   independent selections because the middle encoder now advances them in
+   opposite directions. */
+static uint8_t voltage_digit = 0u;
+static uint8_t current_digit = 0u;
 static bool show_set_values = true;
 static uint32_t actual_voltage_mv;
 static uint32_t actual_current_ma;
 static uint32_t actual_power_mw;
+static ProtectionFault protection_fault;
+static ProtectionFault protection_pending_fault;
+static uint32_t protection_ignore_until;
+static uint32_t protection_bad_since;
+static bool voltage_decay_expected;
+static uint32_t voltage_decay_ceiling_mv;
+static uint32_t voltage_decay_deadline;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -122,6 +138,12 @@ static HAL_StatusTypeDef set_control_codes(uint8_t dac_address,
                                            uint16_t voltage_code,
                                            uint16_t current_code)
 {
+#ifdef ADDATEST_DISABLE_ZERO_CLAMP
+  /* Diagnostic/no-clamp build: PB14/PB15 are analog inputs. Never touch
+     their output latches; only the MCP4728 controls the two nodes. */
+  return MCP4728_WriteInternalRef2x(&hi2c1, dac_address,
+                                   voltage_code, current_code, 0u, 0u);
+#else
   /* Clamp both control nodes before changing the DAC. On any communication
      failure the nodes remain forced low. */
   HAL_GPIO_WritePin(VOLTAGE_ZERO_CLAMP_GPIO_Port,
@@ -146,6 +168,7 @@ static HAL_StatusTypeDef set_control_codes(uint8_t dac_address,
     }
   }
   return status;
+#endif
 }
 
 static uint16_t voltage_mv_to_code(uint32_t mv)
@@ -158,6 +181,52 @@ static uint16_t current_ma_to_code(uint32_t ma)
   return Calibration_ValueToCode(CAL_ISET, ma);
 }
 
+static void protection_arm(void)
+{
+  protection_ignore_until = HAL_GetTick() + 500u;
+  protection_bad_since = 0u;
+  protection_pending_fault = PROTECTION_OK;
+}
+
+static bool voltage_above_limit(uint32_t actual, uint32_t target)
+{
+  return target == 0u ? actual >= 100u :
+      (uint64_t)actual * 100u >= (uint64_t)target * 105u;
+}
+
+static void protection_begin_voltage_decay(uint32_t previous_target_mv)
+{
+  uint32_t ceiling = actual_voltage_mv;
+  if (previous_target_mv > ceiling) ceiling = previous_target_mv;
+  if (voltage_decay_expected && voltage_decay_ceiling_mv > ceiling) {
+    ceiling = voltage_decay_ceiling_mv;
+  }
+  voltage_decay_expected = true;
+  voltage_decay_ceiling_mv = ceiling;
+  voltage_decay_deadline = HAL_GetTick() + 120000u;
+  protection_arm();
+}
+
+static void protection_note_voltage_target(uint32_t previous_target_mv,
+                                           uint32_t new_target_mv)
+{
+  if (voltage_above_limit(actual_voltage_mv, new_target_mv) &&
+      (new_target_mv < previous_target_mv || voltage_decay_expected)) {
+    protection_begin_voltage_decay(previous_target_mv);
+  } else if (!voltage_above_limit(actual_voltage_mv, new_target_mv)) {
+    voltage_decay_expected = false;
+  }
+}
+
+static void protection_note_output_enable(void)
+{
+  if (voltage_above_limit(actual_voltage_mv, target_voltage_mv)) {
+    protection_begin_voltage_decay(actual_voltage_mv);
+  } else {
+    voltage_decay_expected = false;
+  }
+}
+
 static void apply_targets(void)
 {
   if (!app_dac_found) return;
@@ -166,20 +235,33 @@ static void apply_targets(void)
   } else {
     set_control_codes(app_dac_address, voltage_mv_to_code(target_voltage_mv),
                       current_ma_to_code(target_current_ma));
+    protection_arm();
   }
+}
+
+static bool current_limit_active(void)
+{
+  bool cc_input = HAL_GPIO_ReadPin(CC_CV_STATUS_GPIO_Port,
+                                   CC_CV_STATUS_Pin) == GPIO_PIN_SET;
+  bool near_current_limit = target_current_ma != 0u &&
+      (uint64_t)actual_current_ma * 100u >=
+          (uint64_t)target_current_ma * 95u;
+  return output_enabled && (cc_input || near_current_limit);
 }
 
 static void refresh_display(void)
 {
+  if (protection_fault != PROTECTION_OK) {
+    TM1640_SetError(((HAL_GetTick() / 350u) & 1u) != 0u);
+    return;
+  }
   uint32_t voltage_mv = show_set_values ? target_voltage_mv : actual_voltage_mv;
   uint32_t current_ma = show_set_values ? target_current_ma : actual_current_ma;
-  bool cc = output_enabled && target_current_ma != 0u &&
-            actual_current_ma + 50u >= target_current_ma &&
-            actual_voltage_mv + 100u < target_voltage_mv;
+  bool cc = current_limit_active();
   uint16_t blank_mask = 0u;
   if (show_set_values && ((HAL_GetTick() / 350u) & 1u) == 0u) {
-    blank_mask = (uint16_t)((1u << selected_digit) |
-                            (1u << (selected_digit + 3u)));
+    blank_mask = (uint16_t)((1u << voltage_digit) |
+                            (1u << (current_digit + 3u)));
   }
   /* P is always calculated from live voltage/current feedback. */
   TM1640_SetMeasurementsMasked(voltage_mv, current_ma, actual_power_mw,
@@ -187,16 +269,107 @@ static void refresh_display(void)
                                output_enabled && !cc, cc, blank_mask);
 }
 
+static const char *protection_name(void)
+{
+  switch (protection_fault) {
+    case PROTECTION_VOLTAGE: return "VOLTAGE";
+    case PROTECTION_OVERCURRENT: return "OVERCURRENT";
+    default: return "NONE";
+  }
+}
+
+static void protection_clear(void)
+{
+  protection_fault = PROTECTION_OK;
+  protection_bad_since = 0u;
+  protection_pending_fault = PROTECTION_OK;
+  voltage_decay_expected = false;
+  output_enabled = false;
+  apply_targets();
+  refresh_display();
+  uart_log("OK FAULT CLEARED; output remains OFF\r\n");
+}
+
+static void protection_trip(ProtectionFault fault)
+{
+  char line[144];
+  protection_fault = fault;
+  protection_bad_since = 0u;
+  voltage_decay_expected = false;
+  output_enabled = false;
+  apply_targets();
+  snprintf(line, sizeof(line),
+           "ERR %s; output OFF; setU=%lu actualU=%lu setI=%lu actualI=%lu\r\n",
+           protection_name(), (unsigned long)target_voltage_mv,
+           (unsigned long)actual_voltage_mv, (unsigned long)target_current_ma,
+           (unsigned long)actual_current_ma);
+  uart_log(line);
+  refresh_display();
+}
+
+static void protection_evaluate(uint32_t now)
+{
+  if (!output_enabled || protection_fault != PROTECTION_OK ||
+      (int32_t)(now - protection_ignore_until) < 0) {
+    protection_bad_since = 0u;
+    return;
+  }
+
+  bool current_limited = current_limit_active();
+
+  bool voltage_high = voltage_above_limit(actual_voltage_mv,
+                                          target_voltage_mv);
+  if (voltage_decay_expected) {
+    bool reached_new_target = !voltage_high;
+    bool exceeded_old_voltage = voltage_decay_ceiling_mv == 0u ?
+        actual_voltage_mv >= 100u :
+        (uint64_t)actual_voltage_mv * 100u >
+            (uint64_t)voltage_decay_ceiling_mv * 105u;
+    bool timed_out = (int32_t)(now - voltage_decay_deadline) >= 0;
+    if (reached_new_target) {
+      voltage_decay_expected = false;
+    } else if (!exceeded_old_voltage && !timed_out) {
+      /* The output capacitor cannot be actively discharged.  A voltage that
+         is still below the pre-change level is stored energy, not a newly
+         generated overvoltage; overcurrent protection remains active. */
+      voltage_high = false;
+    }
+  }
+  bool voltage_low = target_voltage_mv != 0u && !current_limited &&
+      (uint64_t)actual_voltage_mv * 100u <=
+          (uint64_t)target_voltage_mv * 95u;
+  bool overcurrent = target_current_ma == 0u ? actual_current_ma >= 50u :
+      (uint64_t)actual_current_ma * 100u >=
+          (uint64_t)target_current_ma * 105u;
+
+  ProtectionFault candidate = overcurrent ? PROTECTION_OVERCURRENT :
+                              (voltage_high || voltage_low) ?
+                                  PROTECTION_VOLTAGE : PROTECTION_OK;
+  if (candidate == PROTECTION_OK) {
+    protection_bad_since = 0u;
+    protection_pending_fault = PROTECTION_OK;
+  } else if (protection_bad_since == 0u ||
+             candidate != protection_pending_fault) {
+    protection_bad_since = now;
+    protection_pending_fault = candidate;
+  } else if ((uint32_t)(now - protection_bad_since) >= 250u) {
+    protection_trip(candidate);
+  }
+}
+
 static void log_state(void)
 {
-  char line[128];
+  char line[192];
   snprintf(line, sizeof(line),
            "STATE output=%u setU=%lu mV setI=%lu mA actualU=%lu mV "
-           "actualI=%lu mA actualP=%lu mW view=%s digit=%u\r\n",
+           "actualI=%lu mA actualP=%lu mW view=%s vdigit=%u idigit=%u "
+           "cc=%u settling=%u fault=%s\r\n",
            output_enabled ? 1u : 0u, (unsigned long)target_voltage_mv,
            (unsigned long)target_current_ma, (unsigned long)actual_voltage_mv,
            (unsigned long)actual_current_ma, (unsigned long)actual_power_mw,
-           show_set_values ? "set" : "live", selected_digit);
+           show_set_values ? "set" : "live", voltage_digit, current_digit,
+           current_limit_active() ? 1u : 0u,
+           voltage_decay_expected ? 1u : 0u, protection_name());
   uart_log(line);
 }
 
@@ -262,6 +435,12 @@ static void execute_command(char *line)
     log_adc_values();
   } else if (strcmp(line, "STATE") == 0) {
     log_state();
+  } else if (strcmp(line, "FAULT?") == 0) {
+    char response[48];
+    snprintf(response, sizeof(response), "FAULT %s\r\n", protection_name());
+    uart_log(response);
+  } else if (strcmp(line, "FAULT CLEAR") == 0) {
+    protection_clear();
   } else if (strcmp(line, "CAL?") == 0 ||
              strcmp(line, "CAL SHOW") == 0) {
     log_calibration();
@@ -312,6 +491,15 @@ static void execute_command(char *line)
     Calibration_UseDefaults();
     uart_log("OK CAL DEFAULT RAM ONLY; use CAL SAVE to persist\r\n");
     log_calibration();
+  } else if (strcmp(line, "FWUPDATE") == 0) {
+    /* Make the power output safe before transferring control.  The resident
+       bootloader also asserts both hardware zero clamps immediately at reset. */
+    calibration_output_off();
+    uart_log("OK FWUPDATE; output OFF; entering bootloader\r\n");
+    HAL_Delay(100u);
+    __disable_irq();
+    Bootloader_Request();
+    NVIC_SystemReset();
   } else if (strcmp(line, "VIEW SET") == 0) {
     show_set_values = true;
     refresh_display();
@@ -323,7 +511,9 @@ static void execute_command(char *line)
   } else if (sscanf(line, "VSET %lu", &value) == 1) {
     uint32_t maximum = Calibration_CodeToValue(CAL_VSET, 4095u);
     if (value > maximum) value = maximum;
+    uint32_t previous = target_voltage_mv;
     target_voltage_mv = (uint32_t)value;
+    protection_note_voltage_target(previous, target_voltage_mv);
     apply_targets();
     refresh_display();
     uart_log("OK VSET\r\n");
@@ -335,13 +525,18 @@ static void execute_command(char *line)
     refresh_display();
     uart_log("OK ISET\r\n");
   } else if (strcmp(line, "ON") == 0) {
-    output_enabled = true;
-    /* Match the local middle-button workflow: an active output shows stable
-       live measurements instead of leaving the editable digits blinking. */
-    show_set_values = false;
-    apply_targets();
-    refresh_display();
-    uart_log("OK ON\r\n");
+    if (protection_fault != PROTECTION_OK) {
+      uart_log("ERROR fault latched; use FAULT CLEAR first\r\n");
+    } else {
+      protection_note_output_enable();
+      output_enabled = true;
+      /* Match the local middle-button workflow: an active output shows stable
+         live measurements instead of leaving the editable digits blinking. */
+      show_set_values = false;
+      apply_targets();
+      refresh_display();
+      uart_log("OK ON\r\n");
+    }
   } else if (strcmp(line, "OFF") == 0) {
     output_enabled = false;
     show_set_values = true;
@@ -351,16 +546,23 @@ static void execute_command(char *line)
   } else if (sscanf(line, "SET %u %u", &voltage_code, &current_code) == 2) {
     if (voltage_code > 4095u || current_code > 4095u) {
       uart_log("ERROR DAC code exceeds 4095\r\n");
+    } else if (protection_fault != PROTECTION_OK) {
+      uart_log("ERROR fault latched; use FAULT CLEAR first\r\n");
     } else if (!app_dac_found) {
       uart_log("ERROR MCP4728 unavailable\r\n");
     } else if (set_control_codes(app_dac_address, (uint16_t)voltage_code,
                                  (uint16_t)current_code) == HAL_OK) {
       char response[64];
+      bool was_enabled = output_enabled;
+      uint32_t previous_voltage_mv = target_voltage_mv;
       output_enabled = voltage_code != 0u || current_code != 0u;
       target_voltage_mv =
           Calibration_CodeToValue(CAL_VSET, (uint16_t)voltage_code);
       target_current_ma =
           Calibration_CodeToValue(CAL_ISET, (uint16_t)current_code);
+      protection_note_voltage_target(previous_voltage_mv, target_voltage_mv);
+      if (output_enabled && !was_enabled) protection_note_output_enable();
+      if (output_enabled) protection_arm();
       refresh_display();
       snprintf(response, sizeof(response), "OK SET %u %u\r\n",
                voltage_code, current_code);
@@ -394,6 +596,39 @@ static void poll_uart_commands(void)
   }
 }
 
+static uint32_t digit_step(uint32_t value, uint8_t digit)
+{
+  /* Below 10 units the display is X.XX; from 10 units it is XX.X. */
+  if (value < 10000u) {
+    return digit == 0u ? 1000u : digit == 1u ? 100u : 10u;
+  }
+  return digit == 0u ? 10000u : digit == 1u ? 1000u : 100u;
+}
+
+static uint32_t adjust_value(uint32_t value, int16_t delta,
+                             uint32_t maximum, uint8_t *digit)
+{
+  uint32_t step = digit_step(value, *digit);
+  int64_t next = (int64_t)value + (int64_t)delta * step;
+  if (next < 0) next = 0;
+  if ((uint64_t)next > maximum) next = maximum;
+
+  /* Preserve the decimal place selected by the user across X.XX <-> XX.X.
+     Example: the 1 V digit moves from display position 0 to position 1 when
+     9.00 carries to 10.0, so the next detent produces 11.0, not 20.0. */
+  if (value < 10000u && (uint32_t)next >= 10000u) {
+    if (*digit < 2u) ++*digit;
+  } else if (value >= 10000u && (uint32_t)next < 10000u) {
+    if (*digit > 0u) --*digit;
+  }
+  return (uint32_t)next;
+}
+
+static uint8_t next_digit(uint8_t digit)
+{
+  return (uint8_t)((digit + 1u) % 3u);
+}
+
 static void handle_encoders(void)
 {
   int16_t dv = Encoders_TakeDelta(0u);
@@ -402,44 +637,50 @@ static void handle_encoders(void)
   bool changed = false;
 
   if (dv != 0) {
-    uint32_t step = target_voltage_mv < 10000u ?
-        (selected_digit == 0u ? 1000u : selected_digit == 1u ? 100u : 10u) :
-        (selected_digit == 0u ? 10000u : selected_digit == 1u ? 1000u : 100u);
-    int32_t next = (int32_t)target_voltage_mv + dv * (int32_t)step;
-    if (next < 0) next = 0;
     uint32_t maximum = Calibration_CodeToValue(CAL_VSET, 4095u);
-    if ((uint32_t)next > maximum) next = (int32_t)maximum;
-    target_voltage_mv = (uint32_t)next;
+    uint32_t previous = target_voltage_mv;
+    target_voltage_mv = adjust_value(target_voltage_mv, dv, maximum,
+                                     &voltage_digit);
+    protection_note_voltage_target(previous, target_voltage_mv);
     changed = true;
   }
   if (di != 0) {
-    uint32_t step = target_current_ma < 10000u ?
-        (selected_digit == 0u ? 1000u : selected_digit == 1u ? 100u : 10u) :
-        (selected_digit == 0u ? 10000u : selected_digit == 1u ? 1000u : 100u);
-    int32_t next = (int32_t)target_current_ma + di * (int32_t)step;
-    if (next < 0) next = 0;
     uint32_t maximum = Calibration_CodeToValue(CAL_ISET, 4095u);
-    if ((uint32_t)next > maximum) next = (int32_t)maximum;
-    target_current_ma = (uint32_t)next;
+    target_current_ma = adjust_value(target_current_ma, di, maximum,
+                                     &current_digit);
     changed = true;
   }
-  if (ds != 0) {
-    int32_t next = (int32_t)selected_digit + ds;
-    if (next < 0) next = 0;
-    if (next > 2) next = 2;
-    selected_digit = (uint8_t)next;
+  while (ds > 0) {
+    /* Clockwise/numerically-increasing direction selects the voltage digit. */
+    voltage_digit = next_digit(voltage_digit);
+    --ds;
+    changed = true;
+  }
+  while (ds < 0) {
+    /* Counter-clockwise direction independently selects the current digit. */
+    current_digit = next_digit(current_digit);
+    ++ds;
     changed = true;
   }
   if (Encoders_TakePress(0u)) {
+    uint32_t previous = target_voltage_mv;
     target_voltage_mv = 0u;
+    protection_note_voltage_target(previous, target_voltage_mv);
     changed = true;
   }
   if (Encoders_TakePress(1u)) {
-    show_set_values = !show_set_values;
-    /* The middle encoder is the local output control: leaving the flashing
-       set view applies the targets and enables output; returning to the set
-       view disables output before the values are edited again. */
-    output_enabled = !show_set_values;
+    if (protection_fault != PROTECTION_OK) {
+      /* First press acknowledges the alarm but never restarts the output. */
+      protection_clear();
+      show_set_values = true;
+    } else {
+      show_set_values = !show_set_values;
+      /* The middle encoder is the local output control: leaving the flashing
+         set view applies the targets and enables output; returning to the set
+         view disables output before the values are edited again. */
+      output_enabled = !show_set_values;
+      if (output_enabled) protection_note_output_enable();
+    }
     changed = true;
   }
   if (Encoders_TakePress(2u)) {
@@ -474,6 +715,7 @@ static void service_measurements_and_display(uint32_t now)
         Calibration_CodeToValue(CAL_IREAD, (uint16_t)current_raw);
     actual_power_mw = (uint32_t)
         (((uint64_t)actual_voltage_mv * actual_current_ma + 500u) / 1000u);
+    protection_evaluate(now);
   }
   if ((uint32_t)(now - last_display) >= 50u) {
     last_display = now;
@@ -541,7 +783,7 @@ int main(void)
     uart_log("ERROR: MCP4728 not detected at 0x60..0x67\r\n");
   }
   refresh_display();
-  uart_log("PSU UI ready: ZERO/ON/OFF/VSET/ISET/SET/READ/STATE/VIEW/CAL\r\n");
+  uart_log("PSU UI ready: ZERO/ON/OFF/VSET/ISET/SET/READ/STATE/VIEW/CAL/FWUPDATE\r\n");
   log_calibration();
   /* USER CODE END 2 */
 

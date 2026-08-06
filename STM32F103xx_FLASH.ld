@@ -56,12 +56,14 @@ ENTRY(Reset_Handler)
 MEMORY
 {
 RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 20K
-/* Last two 1 KiB pages (0x0800F800..0x0800FFFF) hold calibration slots. */
-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 62K
+/* 0x08000000..0x08001FFF is occupied by the serial bootloader.
+   The final two 1 KiB pages (0x0800F800..0x0800FFFF) hold calibration. */
+FLASH (rx)      : ORIGIN = 0x08002000, LENGTH = 54K
 }
 
 /* Highest address of the user mode stack */
-_estack = ORIGIN(RAM) + LENGTH(RAM);    /* end of RAM */
+/* Keep the top SRAM word for the reset-persistent bootloader request magic. */
+_estack = ORIGIN(RAM) + LENGTH(RAM) - 4;
 _sstack = _estack - _Min_Stack_Size;
 /* Generate a link error if heap and stack don't fit into RAM */
 _Min_Heap_Size = 0x200;      /* required amount of heap  */

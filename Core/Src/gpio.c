@@ -55,8 +55,10 @@ void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, TM1640_DIN_Pin|TM1640_CLK_Pin, GPIO_PIN_SET);
 
-  /*Configure GPIO pin Output Level */
+  /*Configure zero-clamp output level before enabling open-drain mode. */
+#ifndef ADDATEST_DISABLE_ZERO_CLAMP
   HAL_GPIO_WritePin(GPIOB, VOLTAGE_ZERO_CLAMP_Pin|CURRENT_ZERO_CLAMP_Pin, GPIO_PIN_RESET);
+#endif
 
   /*Configure GPIO pins : ENC2_B_Pin ENC2_A_Pin ENC1_B_Pin */
   GPIO_InitStruct.Pin = ENC2_B_Pin|ENC2_A_Pin|ENC1_B_Pin;
@@ -79,19 +81,41 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PB0 PB1 PB11 PB12
+  /*Configure GPIO pins : PB0 PB1 PB12
                            PB13 PB3 */
-  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_11|GPIO_PIN_12
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_12
                           |GPIO_PIN_13|GPIO_PIN_3;
   GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : TM1640_DIN_Pin TM1640_CLK_Pin VOLTAGE_ZERO_CLAMP_Pin CURRENT_ZERO_CLAMP_Pin */
-  GPIO_InitStruct.Pin = TM1640_DIN_Pin|TM1640_CLK_Pin|VOLTAGE_ZERO_CLAMP_Pin|CURRENT_ZERO_CLAMP_Pin;
+  /* CC/#CV is driven by the power board: high means constant-current mode. */
+  GPIO_InitStruct.Pin = CC_CV_STATUS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(CC_CV_STATUS_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : TM1640_DIN_Pin TM1640_CLK_Pin */
+  GPIO_InitStruct.Pin = TM1640_DIN_Pin|TM1640_CLK_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+#ifdef ADDATEST_DISABLE_ZERO_CLAMP
+  /* A released open-drain output still leaves its output transistor under
+     software control. Analog mode disconnects both the digital input and
+     output stages and is the highest-impedance software configuration. */
+  GPIO_InitStruct.Pin = VOLTAGE_ZERO_CLAMP_Pin|CURRENT_ZERO_CLAMP_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+#else
+  /*Configure GPIO pins : VOLTAGE_ZERO_CLAMP_Pin CURRENT_ZERO_CLAMP_Pin */
+  GPIO_InitStruct.Pin = VOLTAGE_ZERO_CLAMP_Pin|CURRENT_ZERO_CLAMP_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+#endif
 
   /*Configure GPIO pins : ENC3_A_Pin ENC3_B_Pin ENC3_SW_Pin ENC2_SW_Pin */
   GPIO_InitStruct.Pin = ENC3_A_Pin|ENC3_B_Pin|ENC3_SW_Pin|ENC2_SW_Pin;

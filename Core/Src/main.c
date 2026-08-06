@@ -336,11 +336,15 @@ static void execute_command(char *line)
     uart_log("OK ISET\r\n");
   } else if (strcmp(line, "ON") == 0) {
     output_enabled = true;
+    /* Match the local middle-button workflow: an active output shows stable
+       live measurements instead of leaving the editable digits blinking. */
+    show_set_values = false;
     apply_targets();
     refresh_display();
     uart_log("OK ON\r\n");
   } else if (strcmp(line, "OFF") == 0) {
     output_enabled = false;
+    show_set_values = true;
     apply_targets();
     refresh_display();
     uart_log("OK OFF\r\n");

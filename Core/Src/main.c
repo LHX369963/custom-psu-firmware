@@ -77,20 +77,119 @@ static uint32_t protection_bad_since;
 static bool voltage_decay_expected;
 static uint32_t voltage_decay_ceiling_mv;
 static uint32_t voltage_decay_deadline;
+/* USART1 remains at the hardware-qualified 9600 baud.  A compact binary
+   snapshot is emitted after every 50 ms measurement update (20 Hz). */
+#define UART_TX_SIZE 1024u
+#define UART_RX_SIZE 128u
+#define TELEMETRY_FRAME_SIZE 18u
+static uint8_t uart_tx[UART_TX_SIZE];
+static volatile uint16_t uart_tx_head;
+static volatile uint16_t uart_tx_tail;
+static uint16_t telemetry_sequence;
+static bool telemetry_enabled = true;
+static bool uart_command_active;
+static uint32_t uart_command_last_byte;
+static uint8_t uart_rx_byte;
+static uint8_t uart_rx[UART_RX_SIZE];
+static volatile uint16_t uart_rx_head;
+static volatile uint16_t uart_rx_tail;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
-
+static bool current_limit_active(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static void service_uart_tx(void)
+{
+  if (uart_tx_tail != uart_tx_head &&
+      __HAL_UART_GET_FLAG(&huart1, UART_FLAG_TXE) != RESET) {
+    huart1.Instance->DR = uart_tx[uart_tx_tail];
+    uart_tx_tail = (uint16_t)((uart_tx_tail + 1u) % UART_TX_SIZE);
+  }
+}
+
+static uint16_t uart_tx_free(void)
+{
+  return (uint16_t)((uart_tx_tail + UART_TX_SIZE - uart_tx_head - 1u) %
+                    UART_TX_SIZE);
+}
+
+static bool uart_queue(const uint8_t *data, uint16_t length)
+{
+  if (uart_tx_free() < length) return false;
+  for (uint16_t i = 0u; i < length; ++i) {
+    uart_tx[uart_tx_head] = data[i];
+    uart_tx_head = (uint16_t)((uart_tx_head + 1u) % UART_TX_SIZE);
+  }
+  return true;
+}
+
 static void uart_log(const char *message)
 {
-  HAL_UART_Transmit(&huart1, (const uint8_t *)message,
-                    (uint16_t)strlen(message), HAL_MAX_DELAY);
+  const uint8_t *data = (const uint8_t *)message;
+  uint16_t length = (uint16_t)strlen(message);
+  while (!uart_queue(data, length)) service_uart_tx();
+}
+
+static void uart_flush(void)
+{
+  while (uart_tx_tail != uart_tx_head) service_uart_tx();
+  while (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_TC) == RESET) {}
+}
+
+static uint16_t crc16_ccitt(const uint8_t *data, uint16_t length)
+{
+  uint16_t crc = 0xffffu;
+  for (uint16_t i = 0u; i < length; ++i) {
+    crc ^= (uint16_t)data[i] << 8;
+    for (uint8_t bit = 0u; bit < 8u; ++bit) {
+      crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) :
+                              (uint16_t)(crc << 1);
+    }
+  }
+  return crc;
+}
+
+static void put_u16_le(uint8_t *out, uint16_t value)
+{
+  out[0] = (uint8_t)value;
+  out[1] = (uint8_t)(value >> 8);
+}
+
+static void put_u32_le(uint8_t *out, uint32_t value)
+{
+  out[0] = (uint8_t)value;
+  out[1] = (uint8_t)(value >> 8);
+  out[2] = (uint8_t)(value >> 16);
+  out[3] = (uint8_t)(value >> 24);
+}
+
+static void emit_telemetry(uint32_t now)
+{
+  /* Keep the wire idle while a host command is arriving.  Otherwise the
+     PC817 full-duplex link can receive correctly, but the ASCII reply may be
+     delayed behind queued telemetry and become harder for legacy hosts to
+     identify. */
+  if (uart_command_active && (uint32_t)(now - uart_command_last_byte) < 20u)
+    return;
+  uint8_t frame[TELEMETRY_FRAME_SIZE];
+  uint8_t flags = (output_enabled ? 1u : 0u) |
+                  (current_limit_active() ? 2u : 0u) |
+                  (voltage_decay_expected ? 4u : 0u);
+  frame[0] = 0xa5u; frame[1] = 0x5au;
+  frame[2] = 1u; frame[3] = flags;
+  put_u16_le(&frame[4], telemetry_sequence++);
+  put_u32_le(&frame[6], now);
+  put_u16_le(&frame[10], (uint16_t)actual_voltage_mv);
+  put_u16_le(&frame[12], (uint16_t)actual_current_ma);
+  frame[14] = (uint8_t)protection_fault;
+  frame[15] = 0u;
+  put_u16_le(&frame[16], crc16_ccitt(frame, 16u));
+  (void)uart_queue(frame, sizeof(frame));
 }
 
 static uint16_t adc_read_channel(uint32_t channel)
@@ -435,6 +534,12 @@ static void execute_command(char *line)
     log_adc_values();
   } else if (strcmp(line, "STATE") == 0) {
     log_state();
+  } else if (strcmp(line, "TELEM ON") == 0) {
+    telemetry_enabled = true;
+    uart_log("OK TELEM ON\r\n");
+  } else if (strcmp(line, "TELEM OFF") == 0) {
+    telemetry_enabled = false;
+    uart_log("OK TELEM OFF\r\n");
   } else if (strcmp(line, "FAULT?") == 0) {
     char response[48];
     snprintf(response, sizeof(response), "FAULT %s\r\n", protection_name());
@@ -496,7 +601,8 @@ static void execute_command(char *line)
        bootloader also asserts both hardware zero clamps immediately at reset. */
     calibration_output_off();
     uart_log("OK FWUPDATE; output OFF; entering bootloader\r\n");
-    HAL_Delay(100u);
+    uart_flush();
+    HAL_Delay(20u);
     __disable_irq();
     Bootloader_Request();
     NVIC_SystemReset();
@@ -580,12 +686,17 @@ static void poll_uart_commands(void)
   static char line[96];
   static uint32_t used;
   uint8_t byte;
-  while (HAL_UART_Receive(&huart1, &byte, 1u, 1u) == HAL_OK) {
+  while (uart_rx_tail != uart_rx_head) {
+    byte = uart_rx[uart_rx_tail];
+    uart_rx_tail = (uint16_t)((uart_rx_tail + 1u) % UART_RX_SIZE);
+    uart_command_active = true;
+    uart_command_last_byte = HAL_GetTick();
     if (byte == '\r' || byte == '\n') {
       if (used != 0u) {
         line[used] = '\0';
         execute_command(line);
         used = 0u;
+        uart_command_active = false;
       }
     } else if (used + 1u < sizeof(line)) {
       line[used++] = (char)byte;
@@ -594,6 +705,24 @@ static void poll_uart_commands(void)
       uart_log("ERROR command too long\r\n");
     }
   }
+}
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart)
+{
+  if (uart->Instance == USART1) {
+    uint16_t next = (uint16_t)((uart_rx_head + 1u) % UART_RX_SIZE);
+    if (next != uart_rx_tail) {
+      uart_rx[uart_rx_head] = uart_rx_byte;
+      uart_rx_head = next;
+    }
+    (void)HAL_UART_Receive_IT(&huart1, &uart_rx_byte, 1u);
+  }
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
+{
+  if (uart->Instance == USART1)
+    (void)HAL_UART_Receive_IT(&huart1, &uart_rx_byte, 1u);
 }
 
 static uint32_t digit_step(uint32_t value, uint8_t digit)
@@ -716,6 +845,7 @@ static void service_measurements_and_display(uint32_t now)
     actual_power_mw = (uint32_t)
         (((uint64_t)actual_voltage_mv * actual_current_ma + 500u) / 1000u);
     protection_evaluate(now);
+    if (telemetry_enabled) emit_telemetry(now);
   }
   if ((uint32_t)(now - last_display) >= 50u) {
     last_display = now;
@@ -762,6 +892,7 @@ int main(void)
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
   HAL_ADCEx_Calibration_Start(&hadc1);
+  (void)HAL_UART_Receive_IT(&huart1, &uart_rx_byte, 1u);
   TM1640_Init();
   Encoders_Init();
   Calibration_Init();
@@ -799,6 +930,7 @@ int main(void)
     service_measurements_and_display(now);
     handle_encoders();
     poll_uart_commands();
+    service_uart_tx();
   }
   /* USER CODE END 3 */
 }

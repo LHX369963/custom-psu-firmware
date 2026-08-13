@@ -32,15 +32,35 @@ class Bootloader:
 
     def enter(self):
         self.serial.reset_input_buffer()
-        self.serial.write(b"FWUPDATE\n")
-        self.serial.flush()
-        deadline = time.monotonic() + 1.5
-        response = b""
-        while time.monotonic() < deadline:
-            response += self.serial.read(256)
-            if b"entering bootloader" in response:
+        # The 9600-baud application historically polled RX with a marginal
+        # one-millisecond timeout.  Pace the entry command so every byte is
+        # accepted even while automatic telemetry is being transmitted.
+        # Retry entry because PC817 rise/fall margin can occasionally corrupt
+        # one command byte.  A reset/disconnect after the acknowledgement is
+        # expected; reopen the CH340 before speaking the binary protocol.
+        entered = False
+        for _ in range(5):
+            for byte in b"FWUPDATE\n":
+                self.serial.write(bytes((byte,)))
+                self.serial.flush()
+                time.sleep(0.005)
+            deadline = time.monotonic() + 0.6
+            response = b""
+            try:
+                while time.monotonic() < deadline:
+                    response += self.serial.read(256)
+                    if b"entering bootloader" in response:
+                        entered = True
+                        break
+            except serial.SerialException:
+                entered = True
+            if entered:
                 break
-        time.sleep(0.25)
+        if not entered:
+            raise ProtocolError("application did not acknowledge FWUPDATE")
+        self.serial.close()
+        time.sleep(0.35)
+        self.serial.open()
         self.serial.reset_input_buffer()
         self.transact("ping", retries=10)
 

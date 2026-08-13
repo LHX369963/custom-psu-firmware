@@ -47,3 +47,9 @@ python3 firmware/adda_test/bootloader/psu_flash.py --port /dev/ttyUSB0 \
 The uploader sends `FWUPDATE` to the running application. If an update was
 interrupted and the application is invalid, the bootloader waits indefinitely;
 repeat with `--no-enter`.
+
+## Automatic telemetry
+
+The application emits a CRC16-protected 18-byte binary measurement frame every
+50 ms (20 Hz) at 9600 baud from boot. USART RX uses an interrupt-backed ring, so
+ASCII control remains full-duplex. `TELEM OFF` and `TELEM ON` pause or resume it.

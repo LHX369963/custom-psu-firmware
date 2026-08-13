@@ -81,14 +81,15 @@ static uint32_t voltage_decay_deadline;
    snapshot is emitted after every 50 ms measurement update (20 Hz). */
 #define UART_TX_SIZE 1024u
 #define UART_RX_SIZE 128u
-#define TELEMETRY_FRAME_SIZE 18u
+#define TELEMETRY_FRAME_SIZE 12u
 static uint8_t uart_tx[UART_TX_SIZE];
 static volatile uint16_t uart_tx_head;
 static volatile uint16_t uart_tx_tail;
+static uint8_t telemetry_tx[TELEMETRY_FRAME_SIZE];
+static volatile uint8_t telemetry_tx_used;
+static volatile uint8_t telemetry_tx_index;
 static uint16_t telemetry_sequence;
 static bool telemetry_enabled = true;
-static bool uart_command_active;
-static uint32_t uart_command_last_byte;
 static uint8_t uart_rx_byte;
 static uint8_t uart_rx[UART_RX_SIZE];
 static volatile uint16_t uart_rx_head;
@@ -105,8 +106,17 @@ static bool current_limit_active(void);
 /* USER CODE BEGIN 0 */
 static void service_uart_tx(void)
 {
-  if (uart_tx_tail != uart_tx_head &&
-      __HAL_UART_GET_FLAG(&huart1, UART_FLAG_TXE) != RESET) {
+  if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_TXE) == RESET) return;
+  /* A due telemetry frame preempts the low-priority ASCII response stream,
+     even between response bytes.  The host parser strips framed binary data
+     before reassembling ASCII lines. */
+  if (telemetry_tx_used) {
+    huart1.Instance->DR = telemetry_tx[telemetry_tx_index++];
+    if (telemetry_tx_index == TELEMETRY_FRAME_SIZE) {
+      telemetry_tx_index = 0u;
+      telemetry_tx_used = 0u;
+    }
+  } else if (uart_tx_tail != uart_tx_head) {
     huart1.Instance->DR = uart_tx[uart_tx_tail];
     uart_tx_tail = (uint16_t)((uart_tx_tail + 1u) % UART_TX_SIZE);
   }
@@ -137,7 +147,7 @@ static void uart_log(const char *message)
 
 static void uart_flush(void)
 {
-  while (uart_tx_tail != uart_tx_head) service_uart_tx();
+  while (telemetry_tx_used || uart_tx_tail != uart_tx_head) service_uart_tx();
   while (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_TC) == RESET) {}
 }
 
@@ -160,36 +170,27 @@ static void put_u16_le(uint8_t *out, uint16_t value)
   out[1] = (uint8_t)(value >> 8);
 }
 
-static void put_u32_le(uint8_t *out, uint32_t value)
+static void emit_telemetry(void)
 {
-  out[0] = (uint8_t)value;
-  out[1] = (uint8_t)(value >> 8);
-  out[2] = (uint8_t)(value >> 16);
-  out[3] = (uint8_t)(value >> 24);
-}
-
-static void emit_telemetry(uint32_t now)
-{
-  /* Keep the wire idle while a host command is arriving.  Otherwise the
-     PC817 full-duplex link can receive correctly, but the ASCII reply may be
-     delayed behind queued telemetry and become harder for legacy hosts to
-     identify. */
-  if (uart_command_active && (uint32_t)(now - uart_command_last_byte) < 20u)
-    return;
   uint8_t frame[TELEMETRY_FRAME_SIZE];
-  uint8_t flags = (output_enabled ? 1u : 0u) |
-                  (current_limit_active() ? 2u : 0u) |
-                  (voltage_decay_expected ? 4u : 0u);
+  uint8_t status = (output_enabled ? 1u : 0u) |
+                   (current_limit_active() ? 2u : 0u) |
+                   ((uint8_t)protection_fault << 2);
   frame[0] = 0xa5u; frame[1] = 0x5au;
-  frame[2] = 1u; frame[3] = flags;
-  put_u16_le(&frame[4], telemetry_sequence++);
-  put_u32_le(&frame[6], now);
-  put_u16_le(&frame[10], (uint16_t)actual_voltage_mv);
-  put_u16_le(&frame[12], (uint16_t)actual_current_ma);
-  frame[14] = (uint8_t)protection_fault;
-  frame[15] = 0u;
-  put_u16_le(&frame[16], crc16_ccitt(frame, 16u));
-  (void)uart_queue(frame, sizeof(frame));
+  frame[2] = 2u; /* compact telemetry frame type/version */
+  put_u16_le(&frame[3], telemetry_sequence++);
+  put_u16_le(&frame[5], (uint16_t)actual_voltage_mv);
+  put_u16_le(&frame[7], (uint16_t)actual_current_ma);
+  frame[9] = status;
+  put_u16_le(&frame[10], crc16_ccitt(frame, 10u));
+  /* 12 bytes need 12.5 ms at 9600 8N1, well below the 50 ms period.
+     If this ever fires, preserving the already-started frame is safer than
+     corrupting it; the sequence gap makes the missed snapshot explicit. */
+  if (!telemetry_tx_used) {
+    memcpy(telemetry_tx, frame, sizeof(frame));
+    telemetry_tx_index = 0u;
+    telemetry_tx_used = 1u;
+  }
 }
 
 static uint16_t adc_read_channel(uint32_t channel)
@@ -689,14 +690,11 @@ static void poll_uart_commands(void)
   while (uart_rx_tail != uart_rx_head) {
     byte = uart_rx[uart_rx_tail];
     uart_rx_tail = (uint16_t)((uart_rx_tail + 1u) % UART_RX_SIZE);
-    uart_command_active = true;
-    uart_command_last_byte = HAL_GetTick();
     if (byte == '\r' || byte == '\n') {
       if (used != 0u) {
         line[used] = '\0';
         execute_command(line);
         used = 0u;
-        uart_command_active = false;
       }
     } else if (used + 1u < sizeof(line)) {
       line[used++] = (char)byte;
@@ -845,7 +843,7 @@ static void service_measurements_and_display(uint32_t now)
     actual_power_mw = (uint32_t)
         (((uint64_t)actual_voltage_mv * actual_current_ma + 500u) / 1000u);
     protection_evaluate(now);
-    if (telemetry_enabled) emit_telemetry(now);
+    if (telemetry_enabled) emit_telemetry();
   }
   if ((uint32_t)(now - last_display) >= 50u) {
     last_display = now;

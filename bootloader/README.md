@@ -50,6 +50,7 @@ repeat with `--no-enter`.
 
 ## Automatic telemetry
 
-The application emits a CRC16-protected 18-byte binary measurement frame every
-50 ms (20 Hz) at 9600 baud from boot. USART RX uses an interrupt-backed ring, so
-ASCII control remains full-duplex. `TELEM OFF` and `TELEM ON` pause or resume it.
+The application emits a CRC16-protected 12-byte binary measurement frame every
+50 ms (20 Hz) at 9600 baud from boot. It contains only sequence, calibrated
+voltage/current, output/CC/fault status, and CRC. USART RX is interrupt-backed;
+telemetry preempts lower-priority ASCII responses, which use the remaining gaps.

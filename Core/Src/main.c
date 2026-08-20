@@ -473,6 +473,17 @@ static void log_state(void)
   uart_log(line);
 }
 
+static void log_identity(void)
+{
+  const uint32_t *uid = (const uint32_t *)0x1FFFF7E8u;
+  char line[96];
+  snprintf(line, sizeof(line),
+           "ID model=NPS3010 protocol=3 uid=%08lX%08lX%08lX\r\n",
+           (unsigned long)uid[0], (unsigned long)uid[1],
+           (unsigned long)uid[2]);
+  uart_log(line);
+}
+
 static const char *calibration_name(CalibrationChannel channel)
 {
   static const char *names[CAL_CHANNEL_COUNT] = {
@@ -526,7 +537,9 @@ static void execute_command(char *line)
   long gain = 0;
   long offset = 0;
 
-  if (strcmp(line, "ZERO") == 0) {
+  if (strcmp(line, "ID") == 0) {
+    log_identity();
+  } else if (strcmp(line, "ZERO") == 0) {
     output_enabled = false;
     apply_targets();
     refresh_display();
@@ -912,7 +925,7 @@ int main(void)
     uart_log("ERROR: MCP4728 not detected at 0x60..0x67\r\n");
   }
   refresh_display();
-  uart_log("PSU UI ready: ZERO/ON/OFF/VSET/ISET/SET/READ/STATE/VIEW/CAL/FWUPDATE\r\n");
+  uart_log("PSU UI ready: ID/ZERO/ON/OFF/VSET/ISET/SET/READ/STATE/VIEW/CAL/FWUPDATE\r\n");
   log_calibration();
   /* USER CODE END 2 */
 

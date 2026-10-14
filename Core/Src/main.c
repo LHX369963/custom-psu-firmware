@@ -45,6 +45,11 @@ typedef enum {
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define VOLTAGE_RELATIVE_TOLERANCE_PERCENT 5u
+#define VOLTAGE_ABSOLUTE_TOLERANCE_MV 50u
+#define DISPLAY_AVERAGE_SAMPLES 10u
+#define SLOW_TRIM_SAMPLES 10u
+#define SLOW_TRIM_PERCENT 5u
 
 /* USER CODE END PD */
 
@@ -70,6 +75,23 @@ static bool show_set_values = true;
 static uint32_t actual_voltage_mv;
 static uint32_t actual_current_ma;
 static uint32_t actual_power_mw;
+/* Display-only rolling averages; protection and UART retain live readings. */
+static uint32_t display_history[DISPLAY_AVERAGE_SAMPLES][3];
+static uint64_t display_sums[3];
+static uint32_t display_voltage_mv;
+static uint32_t display_current_ma;
+static uint32_t display_power_mw;
+static uint8_t display_sample_count;
+static uint8_t display_sample_index;
+/* A slow outer loop trims calibrated feed-forward DAC codes. The analog
+   CV/CC loops still regulate the output; raw SET bypasses this outer loop. */
+static bool slow_trim_enabled = true;
+static bool slow_trim_raw_mode;
+static bool slow_trim_cc;
+static uint8_t slow_trim_samples;
+static uint32_t slow_trim_sum;
+static int16_t voltage_trim_codes;
+static int16_t current_trim_codes;
 static ProtectionFault protection_fault;
 static ProtectionFault protection_pending_fault;
 static uint32_t protection_ignore_until;
@@ -288,10 +310,25 @@ static void protection_arm(void)
   protection_pending_fault = PROTECTION_OK;
 }
 
+static uint32_t voltage_tolerance_mv(uint32_t target)
+{
+  /* Accept deviations up to max(5% of setpoint, 50 mV), inclusive. */
+  uint32_t relative = (uint32_t)((uint64_t)target *
+      VOLTAGE_RELATIVE_TOLERANCE_PERCENT / 100u);
+  return relative > VOLTAGE_ABSOLUTE_TOLERANCE_MV ? relative :
+      VOLTAGE_ABSOLUTE_TOLERANCE_MV;
+}
+
 static bool voltage_above_limit(uint32_t actual, uint32_t target)
 {
-  return target == 0u ? actual >= 100u :
-      (uint64_t)actual * 100u >= (uint64_t)target * 105u;
+  /* Preserve the existing residual-voltage limit at a zero setpoint. */
+  if (target == 0u) return actual >= 100u;
+  return actual > target && actual - target > voltage_tolerance_mv(target);
+}
+
+static bool voltage_below_limit(uint32_t actual, uint32_t target)
+{
+  return actual < target && target - actual > voltage_tolerance_mv(target);
 }
 
 static void protection_begin_voltage_decay(uint32_t previous_target_mv)
@@ -327,8 +364,25 @@ static void protection_note_output_enable(void)
   }
 }
 
+static void slow_trim_reset(void)
+{
+  slow_trim_samples = 0u;
+  slow_trim_sum = 0u;
+  voltage_trim_codes = 0;
+  current_trim_codes = 0;
+}
+
+static void slow_trim_set_enabled(bool enabled)
+{
+  slow_trim_enabled = enabled;
+  slow_trim_samples = 0u;
+  slow_trim_sum = 0u;
+}
+
 static void apply_targets(void)
 {
+  slow_trim_reset();
+  slow_trim_raw_mode = false;
   if (!app_dac_found) return;
   if (!output_enabled) {
     set_control_codes(app_dac_address, 0u, 0u);
@@ -349,22 +403,43 @@ static bool current_limit_active(void)
   return output_enabled && (cc_input || near_current_limit);
 }
 
+static void update_display_average(void)
+{
+  const uint32_t values[3] = {
+    actual_voltage_mv, actual_current_ma, actual_power_mw
+  };
+  if (display_sample_count < DISPLAY_AVERAGE_SAMPLES) ++display_sample_count;
+  for (uint8_t channel = 0u; channel < 3u; ++channel) {
+    display_sums[channel] -= display_history[display_sample_index][channel];
+    display_history[display_sample_index][channel] = values[channel];
+    display_sums[channel] += values[channel];
+  }
+  display_voltage_mv = (uint32_t)((display_sums[0] + display_sample_count / 2u) /
+                                  display_sample_count);
+  display_current_ma = (uint32_t)((display_sums[1] + display_sample_count / 2u) /
+                                  display_sample_count);
+  display_power_mw = (uint32_t)((display_sums[2] + display_sample_count / 2u) /
+                                display_sample_count);
+  display_sample_index = (uint8_t)((display_sample_index + 1u) %
+                                   DISPLAY_AVERAGE_SAMPLES);
+}
+
 static void refresh_display(void)
 {
   if (protection_fault != PROTECTION_OK) {
     TM1640_SetError(((HAL_GetTick() / 350u) & 1u) != 0u);
     return;
   }
-  uint32_t voltage_mv = show_set_values ? target_voltage_mv : actual_voltage_mv;
-  uint32_t current_ma = show_set_values ? target_current_ma : actual_current_ma;
+  uint32_t voltage_mv = show_set_values ? target_voltage_mv : display_voltage_mv;
+  uint32_t current_ma = show_set_values ? target_current_ma : display_current_ma;
   bool cc = current_limit_active();
   uint16_t blank_mask = 0u;
   if (show_set_values && ((HAL_GetTick() / 350u) & 1u) == 0u) {
     blank_mask = (uint16_t)((1u << voltage_digit) |
                             (1u << (current_digit + 3u)));
   }
-  /* P is always calculated from live voltage/current feedback. */
-  TM1640_SetMeasurementsMasked(voltage_mv, current_ma, actual_power_mw,
+  /* Average measured power, including in the setpoint view. */
+  TM1640_SetMeasurementsMasked(voltage_mv, current_ma, display_power_mw,
                                show_set_values,
                                output_enabled && !cc, cc, blank_mask);
 }
@@ -421,10 +496,8 @@ static void protection_evaluate(uint32_t now)
                                           target_voltage_mv);
   if (voltage_decay_expected) {
     bool reached_new_target = !voltage_high;
-    bool exceeded_old_voltage = voltage_decay_ceiling_mv == 0u ?
-        actual_voltage_mv >= 100u :
-        (uint64_t)actual_voltage_mv * 100u >
-            (uint64_t)voltage_decay_ceiling_mv * 105u;
+    bool exceeded_old_voltage = voltage_above_limit(actual_voltage_mv,
+                                                    voltage_decay_ceiling_mv);
     bool timed_out = (int32_t)(now - voltage_decay_deadline) >= 0;
     if (reached_new_target) {
       voltage_decay_expected = false;
@@ -435,9 +508,8 @@ static void protection_evaluate(uint32_t now)
       voltage_high = false;
     }
   }
-  bool voltage_low = target_voltage_mv != 0u && !current_limited &&
-      (uint64_t)actual_voltage_mv * 100u <=
-          (uint64_t)target_voltage_mv * 95u;
+  bool voltage_low = !current_limited &&
+      voltage_below_limit(actual_voltage_mv, target_voltage_mv);
   bool overcurrent = target_current_ma == 0u ? actual_current_ma >= 50u :
       (uint64_t)actual_current_ma * 100u >=
           (uint64_t)target_current_ma * 105u;
@@ -455,6 +527,93 @@ static void protection_evaluate(uint32_t now)
   } else if ((uint32_t)(now - protection_bad_since) >= 250u) {
     protection_trip(candidate);
   }
+}
+
+static uint32_t slow_trim_deadband(CalibrationChannel read_channel,
+                                   CalibrationChannel set_channel)
+{
+  /* Half an ADC/DAC LSB, rounded up in mV/mA. Do not hunt for precision
+     finer than the calibrated converters can resolve. */
+  uint32_t read_gain = (uint32_t)Calibration_Get(read_channel)->gain;
+  uint32_t set_gain = (uint32_t)Calibration_Get(set_channel)->gain;
+  uint32_t gain = read_gain > set_gain ? read_gain : set_gain;
+  return (gain + 1999999u) / 2000000u;
+}
+
+static int16_t slow_trim_next(CalibrationChannel channel, uint32_t target,
+                              int16_t correction, int32_t direction)
+{
+  uint16_t base = Calibration_ValueToCode(channel, target);
+  if (base == 0u) return 0;
+  uint32_t limit = channel == CAL_VSET ? voltage_tolerance_mv(target) :
+      (uint32_t)((uint64_t)target * SLOW_TRIM_PERCENT / 100u);
+  int32_t bound = (int32_t)((uint64_t)limit * 1000000u /
+                            (uint32_t)Calibration_Get(channel)->gain);
+  if (bound > 4095) bound = 4095;
+  int32_t next = correction + direction;
+  if (next > bound) next = bound;
+  if (next < -bound) next = -bound;
+  /* Nonzero controls remain released; never raise a zero/clamped target. */
+  if ((int32_t)base + next < 1) next = 1 - (int32_t)base;
+  if ((int32_t)base + next > 4095) next = 4095 - (int32_t)base;
+  return (int16_t)next;
+}
+
+static void service_slow_trim(uint32_t now)
+{
+  bool cc = HAL_GPIO_ReadPin(CC_CV_STATUS_GPIO_Port,
+                             CC_CV_STATUS_Pin) == GPIO_PIN_SET;
+  if (!slow_trim_enabled || slow_trim_raw_mode || !app_dac_found ||
+      !output_enabled || protection_fault != PROTECTION_OK ||
+      protection_pending_fault != PROTECTION_OK || voltage_decay_expected ||
+      (int32_t)(now - protection_ignore_until) < 0 ||
+      target_voltage_mv == 0u || target_current_ma == 0u ||
+      (cc ? actual_current_ma == 0u : actual_voltage_mv == 0u) ||
+      (!cc && current_limit_active())) {
+    slow_trim_samples = 0u;
+    slow_trim_sum = 0u;
+    return;
+  }
+  if (slow_trim_samples == 0u || slow_trim_cc != cc) {
+    slow_trim_cc = cc;
+    slow_trim_samples = 0u;
+    slow_trim_sum = 0u;
+  }
+  slow_trim_sum += cc ? actual_current_ma : actual_voltage_mv;
+  if (++slow_trim_samples < SLOW_TRIM_SAMPLES) return;
+
+  uint32_t measured = (slow_trim_sum + SLOW_TRIM_SAMPLES / 2u) /
+                       SLOW_TRIM_SAMPLES;
+  slow_trim_samples = 0u;
+  slow_trim_sum = 0u;
+  uint32_t target = cc ? target_current_ma : target_voltage_mv;
+  uint32_t deadband = slow_trim_deadband(cc ? CAL_IREAD : CAL_VREAD,
+                                        cc ? CAL_ISET : CAL_VSET);
+  int32_t error = (int32_t)target - (int32_t)measured;
+  int32_t direction = error > (int32_t)deadband ? 1 :
+                       error < -(int32_t)deadband ? -1 : 0;
+  if (direction == 0) return;
+  int16_t old = cc ? current_trim_codes : voltage_trim_codes;
+  int16_t next = slow_trim_next(cc ? CAL_ISET : CAL_VSET, target,
+                                old, direction);
+  if (next == old) return;
+  int16_t next_voltage = cc ? voltage_trim_codes : next;
+  int16_t next_current = cc ? next : current_trim_codes;
+  uint16_t voltage_code = (uint16_t)
+      ((int32_t)voltage_mv_to_code(target_voltage_mv) + next_voltage);
+  uint16_t current_code = (uint16_t)
+      ((int32_t)current_ma_to_code(target_current_ma) + next_current);
+
+  /* Continuous volatile update: set_control_codes() would pulse both zero
+     clamps. Do not re-arm protection or change the user's targets here. */
+  if (MCP4728_WriteInternalRef2x(&hi2c1, app_dac_address,
+                                voltage_code, current_code, 0u, 0u) != HAL_OK) {
+    uart_log("ERROR slow trim I2C write failed; output OFF\r\n");
+    protection_trip(PROTECTION_VOLTAGE);
+    return;
+  }
+  voltage_trim_codes = next_voltage;
+  current_trim_codes = next_current;
 }
 
 static void log_state(void)
@@ -560,6 +719,19 @@ static void execute_command(char *line)
     uart_log(response);
   } else if (strcmp(line, "FAULT CLEAR") == 0) {
     protection_clear();
+  } else if (strcmp(line, "TRIM?") == 0) {
+    char response[96];
+    snprintf(response, sizeof(response),
+             "TRIM enabled=%u raw=%u voltage_codes=%d current_codes=%d\r\n",
+             slow_trim_enabled ? 1u : 0u, slow_trim_raw_mode ? 1u : 0u,
+             (int)voltage_trim_codes, (int)current_trim_codes);
+    uart_log(response);
+  } else if (strcmp(line, "TRIM ON") == 0) {
+    slow_trim_set_enabled(true);
+    uart_log("OK TRIM ON\r\n");
+  } else if (strcmp(line, "TRIM OFF") == 0) {
+    slow_trim_set_enabled(false);
+    uart_log("OK TRIM OFF\r\n");
   } else if (strcmp(line, "CAL?") == 0 ||
              strcmp(line, "CAL SHOW") == 0) {
     log_calibration();
@@ -673,6 +845,8 @@ static void execute_command(char *line)
     } else if (set_control_codes(app_dac_address, (uint16_t)voltage_code,
                                  (uint16_t)current_code) == HAL_OK) {
       char response[64];
+      slow_trim_reset();
+      slow_trim_raw_mode = true;
       bool was_enabled = output_enabled;
       uint32_t previous_voltage_mv = target_voltage_mv;
       output_enabled = voltage_code != 0u || current_code != 0u;
@@ -855,7 +1029,9 @@ static void service_measurements_and_display(uint32_t now)
         Calibration_CodeToValue(CAL_IREAD, (uint16_t)current_raw);
     actual_power_mw = (uint32_t)
         (((uint64_t)actual_voltage_mv * actual_current_ma + 500u) / 1000u);
+    update_display_average();
     protection_evaluate(now);
+    service_slow_trim(now);
     if (telemetry_enabled) emit_telemetry();
   }
   if ((uint32_t)(now - last_display) >= 50u) {
@@ -925,7 +1101,7 @@ int main(void)
     uart_log("ERROR: MCP4728 not detected at 0x60..0x67\r\n");
   }
   refresh_display();
-  uart_log("PSU UI ready: ID/ZERO/ON/OFF/VSET/ISET/SET/READ/STATE/VIEW/CAL/FWUPDATE\r\n");
+  uart_log("PSU UI ready: ID/ZERO/ON/OFF/VSET/ISET/SET/READ/STATE/VIEW/TRIM/CAL/FWUPDATE\r\n");
   log_calibration();
   /* USER CODE END 2 */
 
